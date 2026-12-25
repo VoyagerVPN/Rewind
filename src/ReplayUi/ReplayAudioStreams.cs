@@ -1,37 +1,58 @@
-using System.ComponentModel;
+using System.Buffers.Binary;
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
+using System.IO.Pipes;
+using System.Text;
 using NAudio.Wave;
 
 namespace Rewind.Preview;
 
-// FFmpeg декодирует небольшой движущийся участок аудио; видео обрабатывает отдельный mpv-процесс.
+// Изолированный долгоживущий MediaWorker декодирует до 3 дорожек через MediaCore (LGPL libav*) и стримит 6ch f32le PCM;
+// видео обрабатывает отдельный mpv-процесс, а WASAPI IAudioClient в ReplayAudioOutput остаётся неизменным.
 internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
 {
-    private const int ChannelCount = 6;
-    private const int FrameBytes = ChannelCount * sizeof(float);
+    private const int ChannelCount = MediaWorkerAudioState.ChannelCount;
+    private const int FrameBytes = MediaWorkerAudioState.FrameBytes;
+    private const int HeaderBytes = MediaWorkerAudioState.HeaderBytes;
+    private const int PipeBufferBytes = 65536;
+    private const int MaxPacketPayloadBytes = 256 * 1024;
     private static readonly string[] AudioSourceNames = ["system", "discord", "microphone"];
-    private readonly BufferedWaveProvider _buffer = new(WaveFormat.CreateIeeeFloatWaveFormat(48000, ChannelCount), TimeSpan.FromSeconds(.3));
+
+    private readonly BufferedWaveProvider _buffer = new(WaveFormat.CreateIeeeFloatWaveFormat(MediaWorkerAudioState.SampleRate, ChannelCount), TimeSpan.FromSeconds(.3));
     private readonly double[] _gains = new double[3];
     private readonly bool[] _active = new bool[3];
-    private readonly SemaphoreSlim _gate = new(1);
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SemaphoreSlim _pumpWake = new(0, 1);
+    private readonly SemaphoreSlim _dataArrived = new(0, 1);
     private readonly object _requestGate = new();
+    private readonly object _bufferSync = new();
+    private readonly object _pipeStateLock = new();
     private readonly ReplayAudioOutput _audioOutput;
     private readonly bool _ownsOutput;
+    private readonly MediaWorkerProcess _worker = new();
     private ReplayAudioOutput.Lease? _output;
-    public ReplayAudioStreams(ReplayAudioOutput? output = null)
-    { _audioOutput = output ?? new ReplayAudioOutput(); _ownsOutput = output is null; }
-    private Process? _decoder;
-    private Task? _pump;
-    private Task<string>? _errors;
-    private CancellationTokenSource? _decodeCancellation, _requestCancellation;
+
+    private NamedPipeServerStream? _pcmPipe;
+    private string? _pcmPipeName;
+    private Task? _pipePump;
+    private CancellationTokenSource? _pipeCancellation;
+    private CancellationTokenSource? _requestCancellation;
+
     private Clip? _clip;
+    private bool _decoderOpen;
     private volatile bool _playing;
     private double _target, _pausedPosition;
     private long _playStamp;
+    private long _activeStreamId = -1;
+    private long _eofStreamId = -1;
+    private long _errorStreamId = -1;
+    private string? _streamError;
     private int _generation;
     private int _disposed;
+
+    public ReplayAudioStreams(ReplayAudioOutput? output = null)
+    { _audioOutput = output ?? new ReplayAudioOutput(); _ownsOutput = output is null; }
+
     public int Count => _active.Count(active => active);
     public bool HasSource(int source) => _active[source];
     public double Position => _playing ? _target + Stopwatch.GetElapsedTime(_playStamp).TotalSeconds : _pausedPosition;
@@ -40,7 +61,7 @@ internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
     {
         private readonly ISampleProvider _source = buffer.ToSampleProvider();
         private float[] _scratch = [];
-        public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+        public WaveFormat WaveFormat { get; } = WaveFormat.CreateIeeeFloatWaveFormat(MediaWorkerAudioState.SampleRate, 2);
         public int Read(Span<float> output)
         {
             int count = output.Length;
@@ -66,18 +87,44 @@ internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         _clip = clip;
+        MediaAudioSlotDto[] slots = BuildSlots(clip);
         for (int source = 0; source < 3; source++)
-            _active[source] = clip.Audio.ElementAtOrDefault(source) is not null || clip.EmbeddedAudioSources?.Contains(AudioSourceNames[source]) == true || source == 0 && clip.EmbeddedSystemAudio;
+            _active[source] = slots[source].File is not null;
         ReplayAudioOutput.Lease? previous = _output;
-        _output = Count > 0 ? await _audioOutput.AcquireAsync(new Mixer(_buffer, _gains), cancellation) : null;
+        _output = Count > 0 ? await _audioOutput.AcquireAsync(new Mixer(_buffer, _gains), cancellation).ConfigureAwait(false) : null;
         previous?.Dispose();
-        await SeekAsync(position, playing, cancellation);
+        await SeekCoreAsync(position, playing, forceOpen: true, cancellation).ConfigureAwait(false);
     }
+
     public void SetVolume(int source, double gain) => Volatile.Write(ref _gains[source], gain);
+
     public void Pause()
     { if (!_playing) return; _pausedPosition = Position; _playing = false; _output?.Pause(); }
+
     public void Resume()
     { if (_playing) return; _target = _pausedPosition; _playStamp = Stopwatch.GetTimestamp(); _playing = true; if (Count > 0) _output?.Play(); }
+
+    public Task SeekAsync(double position, bool resume, CancellationToken cancellation = default) =>
+        SeekCoreAsync(position, resume, forceOpen: false, cancellation);
+
+    private static MediaAudioSlotDto[] BuildSlots(Clip clip)
+    {
+        var slots = new MediaAudioSlotDto[3];
+        for (int source = 0; source < 3; source++)
+        {
+            int ordinal = clip.EmbeddedAudioSources is string[] sources
+                ? Array.IndexOf(sources, AudioSourceNames[source])
+                : source == 0 && clip.EmbeddedSystemAudio ? 0 : -1;
+            string? external = clip.Audio.ElementAtOrDefault(source);
+            if (ordinal >= 0)
+                slots[source] = new MediaAudioSlotDto(clip.Video, ordinal);
+            else if (!string.IsNullOrEmpty(external))
+                slots[source] = new MediaAudioSlotDto(external, 0);
+            else
+                slots[source] = new MediaAudioSlotDto(null, 0);
+        }
+        return slots;
+    }
 
     private CancellationTokenSource? ReplaceRequestCancellation(CancellationToken cancellation)
     {
@@ -112,59 +159,100 @@ internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
         }
     }
 
-    public async Task SeekAsync(double position, bool resume, CancellationToken cancellation = default)
+    private static void TrySignal(SemaphoreSlim signal)
+    {
+        try
+        {
+            if (signal.CurrentCount == 0)
+                signal.Release();
+        }
+        catch (SemaphoreFullException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void ResetActiveStreamAndBuffer()
+    {
+        lock (_bufferSync)
+        {
+            Volatile.Write(ref _activeStreamId, -1);
+            Volatile.Write(ref _eofStreamId, -1);
+            Volatile.Write(ref _errorStreamId, -1);
+            Volatile.Write(ref _streamError, null);
+            _buffer.ClearBuffer();
+        }
+        TrySignal(_pumpWake);
+    }
+
+    private async Task SeekCoreAsync(double position, bool resume, bool forceOpen, CancellationToken cancellation)
     {
         int generation = Interlocked.Increment(ref _generation);
         CancellationTokenSource? request = ReplaceRequestCancellation(cancellation);
         if (request is null) return;
         bool entered = false;
-        bool decoderStarted = false;
-        bool succeeded = false;
         try
         {
+            // Drop stale buffered chunks immediately so a blocked pump drains the pipe instead of stalling seek.
+            ResetActiveStreamAndBuffer();
             await _gate.WaitAsync(request.Token).ConfigureAwait(false);
             entered = true;
-            await StopDecoderAsync().ConfigureAwait(false);
             request.Token.ThrowIfCancellationRequested();
-            _target = _pausedPosition = Math.Max(0, position); _playing = false; _output?.Stop(); _buffer.ClearBuffer();
-            if (_clip is null || Count == 0) { if (resume) Resume(); succeeded = true; return; }
-            _decodeCancellation = CancellationTokenSource.CreateLinkedTokenSource(request.Token);
-            _decoder = CaptureProcesses.Start(CaptureProcesses.Ffmpeg, Arguments(_clip, position));
-            decoderStarted = true;
-            Process decoder = _decoder; CancellationToken token = _decodeCancellation.Token;
-            _errors = decoder.StandardError.ReadToEndAsync(token);
-            _pump = Task.Run(async () =>
+
+            double clampedPosition = Math.Max(0, position);
+            _target = _pausedPosition = clampedPosition;
+            _playing = false;
+            _output?.Stop();
+            ResetActiveStreamAndBuffer();
+
+            Clip? clip = _clip;
+            if (clip is null || Count == 0)
             {
-                byte[] bytes = new byte[12288];
-                int carry = 0;
-                while (!token.IsCancellationRequested)
-                {
-                    while (_buffer.BufferLength - _buffer.BufferedBytes < bytes.Length)
-                        await Task.Delay(20, token).ConfigureAwait(false);
-                    int count = await decoder.StandardOutput.BaseStream.ReadAsync(bytes.AsMemory(carry, bytes.Length - carry), token).ConfigureAwait(false);
-                    if (count == 0) break;
-                    int total = carry + count;
-                    int aligned = total / FrameBytes * FrameBytes;
-                    if (aligned > 0) _buffer.AddSamples(bytes, 0, aligned);
-                    carry = total - aligned;
-                    if (carry > 0) Buffer.BlockCopy(bytes, aligned, bytes, 0, carry);
-                }
-            }, token);
+                await StopDecoderAsync().ConfigureAwait(false);
+                if (resume && generation == Volatile.Read(ref _generation)) Resume();
+                return;
+            }
+
+            long streamId = await StartWorkerStreamAsync(clip, clampedPosition, forceOpen, request.Token).ConfigureAwait(false);
+            if (streamId < 0) return;
+            request.Token.ThrowIfCancellationRequested();
+
             var timer = Stopwatch.StartNew();
             while (_buffer.BufferedDuration.TotalMilliseconds < 60)
             {
                 request.Token.ThrowIfCancellationRequested();
-                if (_pump.IsFaulted) await _pump.ConfigureAwait(false);
-                if (_pump.IsCompleted || decoder.HasExited)
+                if (Volatile.Read(ref _errorStreamId) == streamId)
                 {
-                    if (decoder.HasExited && decoder.ExitCode != 0) throw new InvalidOperationException(Localization.Text("Message.CouldNotReadClipAudio") + await _errors.ConfigureAwait(false));
-                    break;
+                    string message = Volatile.Read(ref _streamError) ?? string.Empty;
+                    throw new InvalidOperationException(Localization.Text("Message.CouldNotReadClipAudio") + message);
                 }
-                if (timer.Elapsed > TimeSpan.FromSeconds(10)) throw new TimeoutException(Localization.Text("Message.ClipAudioDidNotRespond"));
-                await Task.Delay(5, request.Token).ConfigureAwait(false);
+                if (Volatile.Read(ref _eofStreamId) == streamId)
+                    break;
+                if (_pipePump is null || _pipePump.IsCompleted)
+                {
+                    if (Volatile.Read(ref _errorStreamId) == streamId)
+                    {
+                        string message = Volatile.Read(ref _streamError) ?? string.Empty;
+                        throw new InvalidOperationException(Localization.Text("Message.CouldNotReadClipAudio") + message);
+                    }
+                    if (Volatile.Read(ref _eofStreamId) == streamId)
+                        break;
+                    if (_pipePump is { IsFaulted: true } faultedPump)
+                    {
+                        _decoderOpen = false;
+                        await ResetPcmPipeAsync().ConfigureAwait(false);
+                        await faultedPump.ConfigureAwait(false);
+                    }
+                    _decoderOpen = false;
+                    await ResetPcmPipeAsync().ConfigureAwait(false);
+                    throw new InvalidOperationException(Localization.Text("Message.CouldNotReadClipAudio"));
+                }
+                if (timer.Elapsed > TimeSpan.FromSeconds(10))
+                    throw new TimeoutException(Localization.Text("Message.ClipAudioDidNotRespond"));
+
+                try { await _dataArrived.WaitAsync(5, request.Token).ConfigureAwait(false); }
+                catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0) { return; }
             }
+
             if (generation == Volatile.Read(ref _generation) && resume) Resume();
-            succeeded = true;
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested) { }
         catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0) { }
@@ -172,72 +260,323 @@ internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
         {
             if (entered)
             {
-                if (decoderStarted && !succeeded)
-                    await StopDecoderAsync().ConfigureAwait(false);
                 try { _gate.Release(); } catch (ObjectDisposedException) { }
             }
             CompleteRequestCancellation(request);
         }
     }
 
-    private static List<string> Arguments(Clip clip, double seconds)
+    private async Task<long> StartWorkerStreamAsync(Clip clip, double position, bool forceOpen, CancellationToken token)
     {
-        var args = new List<string> { "-hide_banner", "-v", "error", "-nostdin", "-filter_complex_threads", "1" };
-        var filters = new List<string>(); int inputs = 0; int videoInput = -1;
-        for (int source = 0; source < 3; source++)
+        bool needOpen = forceOpen || !_decoderOpen || !IsPipePumpAlive();
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            int ordinal = clip.EmbeddedAudioSources is string[] sources ? Array.IndexOf(sources, AudioSourceNames[source]) : source == 0 && clip.EmbeddedSystemAudio ? 0 : -1;
-            string? external = clip.Audio.ElementAtOrDefault(source); string? input = null;
-            if (ordinal >= 0)
+            if (needOpen && !IsPipePumpAlive())
+                await ResetPcmPipeAsync().ConfigureAwait(false);
+
+            string pipeName;
+            NamedPipeServerStream pipe;
+            Task? connectTask = null;
+            lock (_pipeStateLock)
             {
-                if (videoInput < 0) { videoInput = inputs++; args.AddRange(["-ss", seconds.ToString("F6", CultureInfo.InvariantCulture), "-i", clip.Video]); }
-                input = $"[{videoInput}:a:{ordinal}]";
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+                if (_pcmPipe is null)
+                {
+                    pipeName = "rewind-media-pcm-" + Guid.NewGuid().ToString("N");
+                    pipe = new NamedPipeServerStream(
+                        pipeName,
+                        PipeDirection.In,
+                        1,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly,
+                        PipeBufferBytes,
+                        0);
+                    _pcmPipe = pipe;
+                    _pcmPipeName = pipeName;
+                    // Keep pipe connect tied to its command timeout rather than rapid-seek cancellation.
+                    connectTask = pipe.WaitForConnectionAsync(CancellationToken.None);
+                    _ = connectTask.ContinueWith(
+                        static t => { _ = t.Exception; },
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                }
+                else
+                {
+                    pipe = _pcmPipe;
+                    pipeName = _pcmPipeName!;
+                }
             }
-            else if (external is not null)
-            { int index = inputs++; args.AddRange(["-ss", seconds.ToString("F6", CultureInfo.InvariantCulture), "-i", external]); input = $"[{index}:a:0]"; }
-            filters.Add(input is null ? $"anullsrc=r=48000:cl=stereo[a{source}]" : input + $"aresample=48000,aformat=sample_fmts=flt:channel_layouts=stereo[a{source}]");
+
+            long assignedId = -1;
+            MediaWorkerResponse response;
+            try
+            {
+                if (needOpen)
+                {
+                    MediaAudioSlotDto[] slots = BuildSlots(clip);
+                    // Avoid cancelling ExecuteAsync mid-IPC: MediaWorkerProcess leaves an unread reply if cancelled by caller token.
+                    response = await _worker.ExecuteAsync(id =>
+                    {
+                        assignedId = id;
+                        Volatile.Write(ref _activeStreamId, id);
+                        return new MediaWorkerCommand(
+                            id,
+                            "audio-open",
+                            PositionSeconds: position,
+                            PcmPipeName: pipeName,
+                            AudioSlots: slots);
+                    }, TimeSpan.FromSeconds(10), CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                {
+                    response = await _worker.ExecuteAsync(id =>
+                    {
+                        assignedId = id;
+                        Volatile.Write(ref _activeStreamId, id);
+                        return new MediaWorkerCommand(
+                            id,
+                            "audio-seek",
+                            PositionSeconds: position);
+                    }, TimeSpan.FromSeconds(5), CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+            catch (TimeoutException error)
+            {
+                ResetActiveStreamAndBuffer();
+                await ResetPcmPipeAsync().ConfigureAwait(false);
+                _decoderOpen = false;
+                throw new TimeoutException(Localization.Text("Message.ClipAudioDidNotRespond"), error);
+            }
+            catch (IOException)
+            {
+                ResetActiveStreamAndBuffer();
+                await ResetPcmPipeAsync().ConfigureAwait(false);
+                _decoderOpen = false;
+                token.ThrowIfCancellationRequested();
+                if (attempt == 0)
+                {
+                    needOpen = true;
+                    continue;
+                }
+                throw;
+            }
+
+            if (!response.Ok)
+            {
+                ResetActiveStreamAndBuffer();
+                if (response.ErrorKind == "decoder-not-open" && attempt == 0)
+                {
+                    await ResetPcmPipeAsync().ConfigureAwait(false);
+                    _decoderOpen = false;
+                    needOpen = true;
+                    continue;
+                }
+                if (connectTask is not null)
+                    await ResetPcmPipeAsync().ConfigureAwait(false);
+                _decoderOpen = false;
+                throw new InvalidOperationException(Localization.Text("Message.CouldNotReadClipAudio") + (response.Error ?? string.Empty));
+            }
+
+            if (connectTask is not null)
+            {
+                using var connectDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                try
+                {
+                    await connectTask.WaitAsync(connectDeadline.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    ResetActiveStreamAndBuffer();
+                    await ResetPcmPipeAsync().ConfigureAwait(false);
+                    _decoderOpen = false;
+                    throw;
+                }
+
+                CancellationTokenSource? pipeCts = null;
+                lock (_pipeStateLock)
+                {
+                    if (Volatile.Read(ref _disposed) == 0 && ReferenceEquals(_pcmPipe, pipe))
+                    {
+                        pipeCts = new CancellationTokenSource();
+                        _pipeCancellation = pipeCts;
+                        CancellationToken pipeToken = pipeCts.Token;
+                        _pipePump = Task.Run(() => RunPipePumpAsync(pipe, pipeToken), CancellationToken.None);
+                    }
+                }
+                if (pipeCts is null)
+                {
+                    try { pipe.Dispose(); } catch (IOException) { } catch (ObjectDisposedException) { }
+                    throw new ObjectDisposedException(nameof(ReplayAudioStreams));
+                }
+            }
+
+            _decoderOpen = true;
+            return assignedId;
         }
-        filters.Add("[a0][a1][a2]join=inputs=3:channel_layout=5.1:map=0.0-FL|0.1-FR|1.0-FC|1.1-LFE|2.0-BL|2.1-BR[mix]");
-        args.AddRange(["-filter_complex", string.Join(';', filters), "-map", "[mix]", "-t", Math.Max(.01, clip.Duration - seconds).ToString("F6", CultureInfo.InvariantCulture), "-ar", "48000", "-ac", "6", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"]);
-        return args;
+
+        return -1;
     }
-    private async Task StopDecoderAsync()
+
+    private bool IsPipePumpAlive() =>
+        _pcmPipe is { IsConnected: true } && _pipePump is { IsCompleted: false };
+
+    private async Task RunPipePumpAsync(NamedPipeServerStream pipe, CancellationToken token)
     {
-        CancellationTokenSource? decodeCancellation = _decodeCancellation;
-        Process? decoder = _decoder;
-        Task? pump = _pump;
-        Task<string>? errors = _errors;
-        _decodeCancellation = null;
-        _decoder = null;
-        _pump = null;
-        _errors = null;
+        byte[] header = new byte[HeaderBytes];
+        byte[] payload = new byte[12288];
         try
         {
-            if (decodeCancellation is not null)
+            while (!token.IsCancellationRequested)
             {
-                try { decodeCancellation.Cancel(); } catch (ObjectDisposedException) { }
-            }
-            if (decoder is not null)
-            {
-                CaptureProcesses.TryKill(decoder);
-                try { await decoder.WaitForExitAsync().ConfigureAwait(false); }
-                catch (Exception error) when (error is Win32Exception or InvalidOperationException or ObjectDisposedException) { }
-            }
-            if (pump is not null)
-            {
-                try { await pump.ConfigureAwait(false); }
-                catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException) { }
-            }
-            if (errors is not null)
-            {
-                try { await errors.ConfigureAwait(false); }
-                catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException) { }
+                if (!await ReadExactAsync(pipe, header.AsMemory(0, HeaderBytes), token).ConfigureAwait(false))
+                    break;
+
+                long streamId = BinaryPrimitives.ReadInt64LittleEndian(header.AsSpan(0, 8));
+                int payloadBytes = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(8, 4));
+                int flags = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(12, 4));
+                if (payloadBytes < 0 || payloadBytes > MaxPacketPayloadBytes)
+                    break;
+
+                if (payloadBytes > payload.Length)
+                    payload = new byte[payloadBytes];
+
+                if (payloadBytes > 0 && !await ReadExactAsync(pipe, payload.AsMemory(0, payloadBytes), token).ConfigureAwait(false))
+                    break;
+
+                if (streamId != Volatile.Read(ref _activeStreamId))
+                    continue;
+
+                if (flags == MediaWorkerAudioState.FlagEof)
+                {
+                    lock (_bufferSync)
+                    {
+                        if (Volatile.Read(ref _activeStreamId) == streamId)
+                            Volatile.Write(ref _eofStreamId, streamId);
+                    }
+                    TrySignal(_dataArrived);
+                    continue;
+                }
+
+                if (flags == MediaWorkerAudioState.FlagError)
+                {
+                    string message = payloadBytes > 0 ? Encoding.UTF8.GetString(payload, 0, payloadBytes) : string.Empty;
+                    lock (_bufferSync)
+                    {
+                        if (Volatile.Read(ref _activeStreamId) == streamId)
+                        {
+                            Volatile.Write(ref _streamError, message);
+                            Volatile.Write(ref _errorStreamId, streamId);
+                        }
+                    }
+                    TrySignal(_dataArrived);
+                    continue;
+                }
+
+                int aligned = payloadBytes / FrameBytes * FrameBytes;
+                if (aligned <= 0) continue;
+
+                while (!token.IsCancellationRequested && Volatile.Read(ref _activeStreamId) == streamId)
+                {
+                    bool added = false;
+                    lock (_bufferSync)
+                    {
+                        if (Volatile.Read(ref _activeStreamId) != streamId)
+                            break;
+                        if (_buffer.BufferLength - _buffer.BufferedBytes >= aligned)
+                        {
+                            _buffer.AddSamples(payload, 0, aligned);
+                            added = true;
+                        }
+                    }
+                    if (added)
+                    {
+                        TrySignal(_dataArrived);
+                        break;
+                    }
+                    try { await _pumpWake.WaitAsync(15, token).ConfigureAwait(false); }
+                    catch (ObjectDisposedException) { return; }
+                }
             }
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or ObjectDisposedException) { }
         finally
         {
-            decoder?.Dispose();
-            decodeCancellation?.Dispose();
+            TrySignal(_dataArrived);
+        }
+    }
+
+    private static async Task<bool> ReadExactAsync(Stream stream, Memory<byte> destination, CancellationToken token)
+    {
+        int offset = 0;
+        while (offset < destination.Length)
+        {
+            int read = await stream.ReadAsync(destination[offset..], token).ConfigureAwait(false);
+            if (read == 0) return false;
+            offset += read;
+        }
+        return true;
+    }
+
+    private async Task ResetPcmPipeAsync()
+    {
+        CancellationTokenSource? pipeCancellation;
+        NamedPipeServerStream? pipe;
+        Task? pump;
+        lock (_pipeStateLock)
+        {
+            pipeCancellation = _pipeCancellation;
+            pipe = _pcmPipe;
+            pump = _pipePump;
+            _pipeCancellation = null;
+            _pcmPipe = null;
+            _pcmPipeName = null;
+            _pipePump = null;
+        }
+
+        if (pipeCancellation is not null)
+        {
+            try { pipeCancellation.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        TrySignal(_pumpWake);
+        try { pipe?.Dispose(); } catch (IOException) { } catch (ObjectDisposedException) { }
+        if (pump is not null)
+        {
+            try { await pump.ConfigureAwait(false); }
+            catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException) { }
+        }
+        pipeCancellation?.Dispose();
+    }
+
+    private async Task CleanupPipeAndWorkerAsync()
+    {
+        try
+        {
+            await ResetPcmPipeAsync().ConfigureAwait(false);
+            await _worker.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or TimeoutException or OperationCanceledException or ObjectDisposedException or InvalidDataException)
+        {
+        }
+    }
+
+    private async Task StopDecoderAsync()
+    {
+        ResetActiveStreamAndBuffer();
+        if (!_decoderOpen) return;
+        _decoderOpen = false;
+        try
+        {
+            // Rely on ExecuteAsync's internal deadline so timeout resets the control pipe instead of desyncing it.
+            _ = await _worker.ExecuteAsync(
+                id => new MediaWorkerCommand(id, "audio-stop"),
+                TimeSpan.FromSeconds(2),
+                CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or TimeoutException or OperationCanceledException or ObjectDisposedException or InvalidDataException)
+        {
+            await ResetPcmPipeAsync().ConfigureAwait(false);
         }
     }
 
@@ -246,10 +585,20 @@ internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
         if (Volatile.Read(ref _disposed) != 0) return;
         Interlocked.Increment(ref _generation);
         CancelActiveRequest();
+        ResetActiveStreamAndBuffer();
         try { await _gate.WaitAsync().ConfigureAwait(false); }
         catch (ObjectDisposedException) { return; }
-        try { _playing = false; _output?.Stop(); await StopDecoderAsync().ConfigureAwait(false); _buffer.ClearBuffer(); }
-        finally { try { _gate.Release(); } catch (ObjectDisposedException) { } }
+        try
+        {
+            _playing = false;
+            _output?.Stop();
+            await StopDecoderAsync().ConfigureAwait(false);
+            ResetActiveStreamAndBuffer();
+        }
+        finally
+        {
+            try { _gate.Release(); } catch (ObjectDisposedException) { }
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -257,6 +606,7 @@ internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         Interlocked.Increment(ref _generation);
         CancelActiveRequest();
+        ResetActiveStreamAndBuffer();
         bool acquired = false;
         try
         {
@@ -265,7 +615,9 @@ internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
             _playing = false;
             _output?.Stop();
             await StopDecoderAsync().ConfigureAwait(false);
-            _buffer.ClearBuffer();
+            await ResetPcmPipeAsync().ConfigureAwait(false);
+            await _worker.DisposeAsync().ConfigureAwait(false);
+            ResetActiveStreamAndBuffer();
         }
         catch (ObjectDisposedException) { }
         finally
@@ -275,7 +627,12 @@ internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
             finally
             {
                 if (_ownsOutput) _audioOutput.Dispose();
-                if (acquired) _gate.Dispose();
+                if (acquired)
+                {
+                    _gate.Dispose();
+                    _pumpWake.Dispose();
+                    _dataArrived.Dispose();
+                }
             }
         }
     }
@@ -285,21 +642,30 @@ internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         Interlocked.Increment(ref _generation);
         CancelActiveRequest();
+        ResetActiveStreamAndBuffer();
         bool acquired = false;
         try
         {
-            try { Volatile.Read(ref _decodeCancellation)?.Cancel(); } catch (ObjectDisposedException) { }
-            CaptureProcesses.TryKill(Volatile.Read(ref _decoder));
             acquired = _gate.Wait(TimeSpan.FromSeconds(2));
             if (acquired)
             {
                 _playing = false;
                 _output?.Stop();
-                StopDecoderAsync().GetAwaiter().GetResult();
-                _buffer.ClearBuffer();
+                _decoderOpen = false;
+                Task.Run(CleanupPipeAndWorkerAsync).Wait(TimeSpan.FromSeconds(2));
+                ResetActiveStreamAndBuffer();
+            }
+            else
+            {
+                // Always tear down the pipe and dispose the worker even if an uncancellable audio-open still holds _gate.
+                _playing = false;
+                _output?.Stop();
+                _decoderOpen = false;
+                _ = Task.Run(CleanupPipeAndWorkerAsync);
             }
         }
         catch (ObjectDisposedException) { }
+        catch (AggregateException) { }
         finally
         {
             if (acquired) _gate.Release();
@@ -307,7 +673,12 @@ internal sealed class ReplayAudioStreams : IDisposable, IAsyncDisposable
             finally
             {
                 if (_ownsOutput) _audioOutput.Dispose();
-                if (acquired) _gate.Dispose();
+                if (acquired)
+                {
+                    _gate.Dispose();
+                    _pumpWake.Dispose();
+                    _dataArrived.Dispose();
+                }
             }
         }
     }
