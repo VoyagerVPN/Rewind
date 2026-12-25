@@ -873,5 +873,67 @@ int main() {
         return 1;
     }
 
+    // 14. Open-GOP H.264 MP4 regression: leading cross-GOP B-frames and B-pyramid recovery points.
+    const fs::path fixturesDir = fs::path(__FILE__).parent_path() / "Fixtures";
+    const fs::path openGopMp4 = fixturesDir / "h264-open-gop.mp4";
+    const fs::path openGopPyramidMp4 = fixturesDir / "h264-open-gop-pyramid.mp4";
+    for (const fs::path& fixture : {openGopMp4, openGopPyramidMp4}) {
+        if (!expect(fs::exists(fixture), "open-GOP H.264 MP4 fixture must exist")) {
+            std::fprintf(stderr, "  missing=%s\n", toUtf8(fixture).c_str());
+            return 1;
+        }
+        for (double pos : {0.0, 0.5, 0.87, 0.93, 1.0, 1.07, 1.5, 2.0, 2.5}) {
+            status = rewind_media_probe_video(toUtf8(fixture).c_str(), pos, 0.5, &result, errBuf, sizeof(errBuf));
+            if (!expect(status == REWIND_MEDIA_OK && result.decoded_frames >= 5,
+                        "healthy open-GOP H.264 MP4 must succeed across all GOPs and leading B-frames")) {
+                std::fprintf(stderr, "  file=%s pos=%.2f status=%d frames=%d first=%.4f err=%s\n",
+                             toUtf8(fixture.filename()).c_str(), pos, status, result.decoded_frames, result.first_frame_seconds, errBuf);
+                return 1;
+            }
+            if (!expect(result.first_frame_seconds >= pos - 0.1 && result.first_frame_seconds <= pos + 0.1,
+                        "open-GOP H.264 MP4 first_frame_seconds must stay aligned to requested position")) {
+                std::fprintf(stderr, "  file=%s pos=%.2f first=%.4f\n",
+                             toUtf8(fixture.filename()).c_str(), pos, result.first_frame_seconds);
+                return 1;
+            }
+        }
+        for (double eofPos : {3.1, 70.0}) {
+            status = rewind_media_probe_video(toUtf8(fixture).c_str(), eofPos, 0.5, &result, errBuf, sizeof(errBuf));
+            if (!expect(status == REWIND_MEDIA_ERR_NO_FRAMES && result.decoded_frames == 0,
+                        "open-GOP H.264 MP4 past EOF must return REWIND_MEDIA_ERR_NO_FRAMES")) {
+                std::fprintf(stderr, "  file=%s pos=%.2f status=%d frames=%d err=%s\n",
+                             toUtf8(fixture.filename()).c_str(), eofPos, status, result.decoded_frames, errBuf);
+                return 1;
+            }
+        }
+    }
+
+    // Corrupt GOP 1 inside the open-GOP pyramid MP4 to confirm post-seek H.264 checks still reject real damage.
+    std::vector<uint8_t> ogBytes;
+    if (!expect(readFileBytes(openGopPyramidMp4, ogBytes) && ogBytes.size() > 1024, "reading h264-open-gop-pyramid.mp4 bytes")) return 1;
+    size_t ogMdatOffset = 0;
+    size_t ogMdatLength = 0;
+    if (!expect(findMdatPayloadRange(ogBytes, ogMdatOffset, ogMdatLength) && ogMdatLength > 256,
+                "locating mdat payload in h264-open-gop-pyramid.mp4")) return 1;
+    const size_t ogCorruptStart = ogMdatOffset + ogMdatLength * 40 / 100;
+    for (size_t i = 0; i < 64 && ogCorruptStart + i < ogMdatOffset + ogMdatLength; ++i) {
+        ogBytes[ogCorruptStart + i] ^= 0xFF;
+    }
+    const fs::path corruptOpenGopMp4 = temp.dir / "corrupt-open-gop-gop1.mp4";
+    if (!expect(writeFileBytes(corruptOpenGopMp4, ogBytes.data(), ogBytes.size()), "writing corrupt-open-gop-gop1.mp4")) return 1;
+
+    status = rewind_media_probe_video(toUtf8(corruptOpenGopMp4).c_str(), 1.0, 0.5, &result, errBuf, sizeof(errBuf));
+    if (!expect(status != REWIND_MEDIA_OK && result.decoded_frames == 0,
+                "corrupt open-GOP H.264 MP4 must reject damaged GOP 1 segment")) {
+        std::fprintf(stderr, "  status=%d frames=%d err=%s\n", status, result.decoded_frames, errBuf);
+        return 1;
+    }
+    status = rewind_media_probe_video(toUtf8(corruptOpenGopMp4).c_str(), 2.5, 0.5, &result, errBuf, sizeof(errBuf));
+    if (!expect(status == REWIND_MEDIA_OK && result.decoded_frames >= 5,
+                "partially corrupt open-GOP H.264 MP4 must recover at intact GOP 2")) {
+        std::fprintf(stderr, "  status=%d frames=%d err=%s\n", status, result.decoded_frames, errBuf);
+        return 1;
+    }
+
     return 0;
 }

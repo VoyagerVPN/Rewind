@@ -12,8 +12,14 @@ constexpr double kWindowEpsilonSeconds = 1e-6;
 constexpr double kInitialKeyframeBackoffSeconds = 1.0;
 constexpr double kMaxKeyframeSearchSeconds = 60.0;
 constexpr int kMaxKeyframeSearchAttempts = 10;
+constexpr int32_t kMaxOpenGopLeadingFrames = 16;
 constexpr int kStrictErrorRecognition =
     AV_EF_CRCCHECK | AV_EF_BITSTREAM | AV_EF_BUFFER | AV_EF_EXPLODE;
+// Open-GOP H.264 recovery points can emit benign post-seek "mmco: unref short failure"
+// warnings for previous-GOP DPB entries; keep CRC/bitstream/buffer checks enabled so
+// corrupt frames still fail via AV_FRAME_FLAG_CORRUPT / decode_error_flags.
+constexpr int kPostSeekH264ErrorRecognition =
+    AV_EF_CRCCHECK | AV_EF_BITSTREAM | AV_EF_BUFFER;
 
 bool isIoError(int avErr) noexcept {
     return avErr == AVERROR(ENOENT) ||
@@ -486,7 +492,10 @@ REWIND_MEDIA_API int32_t rewind_media_probe_video(
     }
 
     codecCtx->thread_count = 2;
-    codecCtx->err_recognition = kStrictErrorRecognition;
+    codecCtx->err_recognition =
+        (position_seconds > 0.0 && videoStream->codecpar->codec_id == AV_CODEC_ID_H264)
+            ? kPostSeekH264ErrorRecognition
+            : kStrictErrorRecognition;
 
     avErr = avcodec_open2(codecCtx.get(), decoder, nullptr);
     if (avErr < 0) {
@@ -616,6 +625,10 @@ REWIND_MEDIA_API int32_t rewind_media_probe_video(
     };
 
     bool usingPrefetched = hasPrefetchedPacket;
+    bool awaitSeekRecoveryPoint = position_seconds > 0.0;
+    bool hasSeekKeyPts = false;
+    double seekKeyPtsSeconds = 0.0;
+    int32_t leadingDropped = 0;
     while (!reachedWindowEnd) {
         if (usingPrefetched) {
             usingPrefetched = false;
@@ -632,6 +645,32 @@ REWIND_MEDIA_API int32_t rewind_media_probe_video(
             av_packet_unref(packet.get());
             rewind_media::writeError(error_buf, error_buf_size, "Demuxer reported a corrupt video packet.");
             return REWIND_MEDIA_ERR_FORMAT;
+        }
+
+        const bool isKeyPacket = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+        const bool hasPacketPts = packet->pts != AV_NOPTS_VALUE && streamTimeBase > 0.0;
+        const double packetPtsSeconds = hasPacketPts
+            ? static_cast<double>(packet->pts) * streamTimeBase
+            : std::numeric_limits<double>::quiet_NaN();
+        if (awaitSeekRecoveryPoint) {
+            awaitSeekRecoveryPoint = false;
+            if (isKeyPacket && hasPacketPts) {
+                hasSeekKeyPts = true;
+                seekKeyPtsSeconds = packetPtsSeconds;
+            }
+        } else if (hasSeekKeyPts) {
+            // Skip open-GOP leading pictures whose PTS precedes the seek recovery point so
+            // strict decoding does not fail on missing previous-GOP references (for example,
+            // H.264 mmco errors). Stop after the next keyframe or once target frames decode.
+            if (isKeyPacket || decodedFrames > 0) {
+                hasSeekKeyPts = false;
+            } else if (hasPacketPts &&
+                       packetPtsSeconds < seekKeyPtsSeconds - kWindowEpsilonSeconds &&
+                       leadingDropped < kMaxOpenGopLeadingFrames) {
+                ++leadingDropped;
+                av_packet_unref(packet.get());
+                continue;
+            }
         }
 
         bool packetPending = true;
