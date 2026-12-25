@@ -65,7 +65,7 @@ internal static class VideoWorker
                             long openStamp = Stopwatch.GetTimestamp();
                             VideoFileIdentity? before = command.AllowDamaged ? null : VideoProbeCache.ReadIdentity(command.File!);
                             bool probeCached = !command.AllowDamaged && VideoProbeCache.Matches(command.Validation, command.File!, command.Time / 1000d, before);
-                            if (!command.AllowDamaged && !probeCached) await VideoRecovery.ProbeAsync(command.File!, command.Time / 1000d, cancellation.Token);
+                            if (!command.AllowDamaged && !probeCached) await VideoRecovery.ProbeInIsolatedWorkerAsync(command.File!, command.Time / 1000d, cancellation.Token);
                             double probeMs = Stopwatch.GetElapsedTime(openStamp).TotalMilliseconds;
                             string? configuredCache = Environment.GetEnvironmentVariable("REWIND_VIDEO_CACHE");
                             string cache = !string.IsNullOrWhiteSpace(configuredCache)
