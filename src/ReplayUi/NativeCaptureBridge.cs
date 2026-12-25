@@ -74,7 +74,8 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
             return cached;
         return Task.Run(() => GetOrQueryCodecsAsync(adapterIndex, onError)).GetAwaiter().GetResult();
     }
-    private readonly NamedPipeServerStream _pipe;
+    private readonly NamedPipeServerStream? _pipe;
+    private readonly Action<ReadOnlySpan<byte>, long, bool, MediaVideoCodec>? _onPacket;
     private readonly CancellationTokenSource _cancel = new();
     private readonly SemaphoreSlim _logGate = new(1, 1);
     private readonly Task _task;
@@ -89,12 +90,14 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
     private readonly Action<string>? _diagnosticWarning;
     private int _disposed;
     private double _firstFrameSeconds = double.NaN;
+    private long _duplicatedFrames;
     public string Path { get; }
     public string? Error => Volatile.Read(ref _error);
     public bool Recovering => _recovering;
     public CaptureMonitor Monitor => Volatile.Read(ref _monitor);
     public string? LogWarning => Volatile.Read(ref _logWarning);
     public double FirstFrameSeconds => Volatile.Read(ref _firstFrameSeconds);
+    public long DuplicatedFrames => Interlocked.Read(ref _duplicatedFrames);
 
     public NativeCaptureBridge(CaptureMonitor monitor, MonitorRecordingProfile profile, long epoch, string log,
         Action<string>? diagnosticWarning = null, Func<IReadOnlyList<CaptureMonitor>>? readMonitors = null, string videoCodec = "h264")
@@ -107,91 +110,130 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
         string name = "rewind-video-capture-" + Guid.NewGuid().ToString("N");
         Path = @"\\.\pipe\" + name;
         _pipe = new NamedPipeServerStream(name, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 1024 * 1024);
-        _task = Task.Run(async () =>
+        _task = Task.Run(() => RunWorkerLoopAsync(monitor, profile, epoch, log, readMonitors, videoCodec));
+    }
+
+    public NativeCaptureBridge(CaptureMonitor monitor, MonitorRecordingProfile profile, long epoch, string log,
+        Action<ReadOnlySpan<byte>, long, bool, MediaVideoCodec> onPacket,
+        Action<string>? diagnosticWarning = null, Func<IReadOnlyList<CaptureMonitor>>? readMonitors = null, string videoCodec = "h264")
+    {
+        ArgumentNullException.ThrowIfNull(onPacket);
+        if (videoCodec is not ("h264" or "hevc" or "av1"))
+            throw new ArgumentException(Localization.Text("Message.InvalidVideoCodec"), nameof(videoCodec));
+        _onPacket = onPacket;
+        _diagnosticWarning = diagnosticWarning;
+        _monitor = monitor;
+        Path = string.Empty;
+        readMonitors ??= MonitorCatalog.Read;
+        _task = Task.Run(() => RunWorkerLoopAsync(monitor, profile, epoch, log, readMonitors, videoCodec));
+    }
+
+    private async Task RunWorkerLoopAsync(CaptureMonitor monitor, MonitorRecordingProfile profile, long epoch, string log,
+        Func<IReadOnlyList<CaptureMonitor>> readMonitors, string videoCodec)
+    {
+        try
         {
-            try
-            {
+            if (_pipe is not null)
                 await _pipe.WaitForConnectionAsync(_cancel.Token);
-                (int width, int height) = profile.OutputSize(monitor.Width, monitor.Height, videoCodec);
-                CaptureMonitor current = monitor;
-                Stopwatch? outage = null;
-                int restarts = 0;
-                while (!_stopping)
+            (int width, int height) = profile.OutputSize(monitor.Width, monitor.Height, videoCodec);
+            CaptureMonitor current = monitor;
+            Stopwatch? outage = null;
+            int restarts = 0;
+            while (!_stopping)
+            {
+                if (outage is not null)
                 {
-                    if (outage is not null)
+                    int delay = Math.Min(5000, 150 * (1 << Math.Min(restarts, 6)));
+                    TimeSpan remaining = RecoveryLimit - outage.Elapsed;
+                    if (remaining <= TimeSpan.FromMilliseconds(delay))
                     {
-                        int delay = Math.Min(5000, 150 * (1 << Math.Min(restarts, 6)));
-                        TimeSpan remaining = RecoveryLimit - outage.Elapsed;
-                        if (remaining <= TimeSpan.FromMilliseconds(delay))
-                        {
-                            if (remaining > TimeSpan.Zero) await Task.Delay(remaining, _cancel.Token);
-                            if (_stopping) break;
-                            throw new IOException(Localization.Text("Message.CouldNotRecoverVideoCaptureFor") + monitor.Label + Localization.Text("Message.Details") + log);
-                        }
-                        await Task.Delay(delay, _cancel.Token);
+                        if (remaining > TimeSpan.Zero) await Task.Delay(remaining, _cancel.Token);
                         if (_stopping) break;
-                        await WriteLogAsync(log, $"restart={++restarts}");
-                        // При переустановке драйвера порядковые номера DXGI могут измениться.
-                        try
-                        {
-                            CaptureMonitor? match = readMonitors().SingleOrDefault(item =>
-                                string.Equals(item.Identity, monitor.Identity, StringComparison.OrdinalIgnoreCase));
-                            if (match is null) { await WriteLogAsync(log, "monitor-not-found: " + monitor.Label); continue; }
-                            current = match;
-                        }
-                        catch (Exception error) when (error is ExternalException or InvalidOperationException)
-                        { await WriteLogAsync(log, "monitor-discovery-error: " + error.Message); continue; }
+                        throw new IOException(Localization.Text("Message.CouldNotRecoverVideoCaptureFor") + monitor.Label + Localization.Text("Message.Details") + log);
                     }
-                    long launched = Stopwatch.GetTimestamp();
-                    using Process process = CaptureProcesses.Start(AppVersion.WorkerPath,
-                        [current.AdapterIndex.ToString(CultureInfo.InvariantCulture), current.OutputIndex.ToString(CultureInfo.InvariantCulture),
-                        profile.Fps.ToString(CultureInfo.InvariantCulture), width.ToString(CultureInfo.InvariantCulture), height.ToString(CultureInfo.InvariantCulture),
-                        Environment.ProcessId.ToString(CultureInfo.InvariantCulture), epoch.ToString(CultureInfo.InvariantCulture), videoCodec]);
-                    lock (_gate)
-                    {
-                        _process = process;
-                        if (_stopping) TryCloseInput(process);
-                    }
-                    await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "worker-started", utc = DateTimeOffset.UtcNow, pid = process.Id, epochQpc100ns = epoch, codec = videoCodec }));
-                    Task errors = ReadErrorsAsync(process, log);
+                    await Task.Delay(delay, _cancel.Token);
+                    if (_stopping) break;
+                    await WriteLogAsync(log, $"restart={++restarts}");
+                    // При переустановке драйвера порядковые номера DXGI могут измениться.
                     try
                     {
-                        Stream video = process.StandardOutput.BaseStream;
-                        if (outage is null || await ResumePipeAsync(process, video, current, RecoveryLimit - outage.Elapsed))
-                            await video.CopyToAsync(_pipe, 256 * 1024, _cancel.Token);
+                        CaptureMonitor? match = readMonitors().SingleOrDefault(item =>
+                            string.Equals(item.Identity, monitor.Identity, StringComparison.OrdinalIgnoreCase));
+                        if (match is null) { await WriteLogAsync(log, "monitor-not-found: " + monitor.Label); continue; }
+                        current = match;
+                    }
+                    catch (Exception error) when (error is ExternalException or InvalidOperationException)
+                    { await WriteLogAsync(log, "monitor-discovery-error: " + error.Message); continue; }
+                }
+                long launched = Stopwatch.GetTimestamp();
+                using Process process = CaptureProcesses.Start(AppVersion.WorkerPath,
+                    [current.AdapterIndex.ToString(CultureInfo.InvariantCulture), current.OutputIndex.ToString(CultureInfo.InvariantCulture),
+                    profile.Fps.ToString(CultureInfo.InvariantCulture), width.ToString(CultureInfo.InvariantCulture), height.ToString(CultureInfo.InvariantCulture),
+                    Environment.ProcessId.ToString(CultureInfo.InvariantCulture), epoch.ToString(CultureInfo.InvariantCulture), videoCodec]);
+                lock (_gate)
+                {
+                    _process = process;
+                    if (_stopping) TryCloseInput(process);
+                }
+                await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "worker-started", utc = DateTimeOffset.UtcNow, pid = process.Id, epochQpc100ns = epoch, codec = videoCodec }));
+                Task errors = ReadErrorsAsync(process, log);
+                try
+                {
+                    Stream video = process.StandardOutput.BaseStream;
+                    if (_onPacket is not null)
+                    {
+                        var reader = new VideoPacketReader();
+                        bool streamActive = true;
+                        if (outage is not null)
+                        {
+                            var keyframe = await ResumePacketStreamAsync(process, reader, video, current, RecoveryLimit - outage.Elapsed, log);
+                            if (keyframe is { } firstPacket)
+                                _onPacket(firstPacket.Payload.Span, firstPacket.Pts100ns, firstPacket.IsKeyframe, firstPacket.Codec);
+                            else
+                                streamActive = false;
+                        }
+                        if (streamActive)
+                            await PumpPacketStreamAsync(process, reader, video, _onPacket, log);
                         else
                             CaptureProcesses.TryKill(process);
-                        await process.WaitForExitAsync(_cancel.Token);
-                        await errors;
                     }
-                    finally
+                    else
                     {
-                        lock (_gate) _process = null;
-                        CaptureProcesses.TryKill(process);
-                        try { await process.WaitForExitAsync(); }
-                        catch (Exception exitError) when (exitError is Win32Exception or InvalidOperationException or ObjectDisposedException) { }
-                        try { await errors; }
-                        catch (Exception) { }
+                        if (outage is null || await ResumePipeAsync(process, video, current, RecoveryLimit - outage.Elapsed))
+                            await video.CopyToAsync(_pipe!, 256 * 1024, _cancel.Token);
+                        else
+                            CaptureProcesses.TryKill(process);
                     }
-                    if (_stopping) break;
-                    if (outage is null || !_recovering && Stopwatch.GetElapsedTime(launched) >= TimeSpan.FromSeconds(10))
-                    { outage = Stopwatch.StartNew(); restarts = 0; }
-                    _recovering = true;
-                    await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "worker-exited", utc = DateTimeOffset.UtcNow, pid = process.Id, exitCode = process.ExitCode, restarts }));
+                    await process.WaitForExitAsync(_cancel.Token);
+                    await errors;
                 }
+                finally
+                {
+                    lock (_gate) _process = null;
+                    CaptureProcesses.TryKill(process);
+                    try { await process.WaitForExitAsync(); }
+                    catch (Exception exitError) when (exitError is Win32Exception or InvalidOperationException or ObjectDisposedException) { }
+                    try { await errors; }
+                    catch (Exception) { }
+                }
+                if (_stopping) break;
+                if (outage is null || !_recovering && Stopwatch.GetElapsedTime(launched) >= TimeSpan.FromSeconds(10))
+                { outage = Stopwatch.StartNew(); restarts = 0; }
+                _recovering = true;
+                await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "worker-exited", utc = DateTimeOffset.UtcNow, pid = process.Id, exitCode = process.ExitCode, restarts }));
             }
-            catch (Exception error) when (_stopping && error is OperationCanceledException or IOException or ObjectDisposedException) { }
-            catch (Exception error)
-            {
-                await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "bridge-failed", utc = DateTimeOffset.UtcNow, error = error.ToString() }));
-                Volatile.Write(ref _error, Localization.Text("Message.VideoCaptureError") + error.Message);
-            }
-            finally
-            {
-                await CloseLogWriterAsync();
-                _pipe.Dispose();
-            }
-        });
+        }
+        catch (Exception error) when (_stopping && error is OperationCanceledException or IOException or ObjectDisposedException) { }
+        catch (Exception error)
+        {
+            await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "bridge-failed", utc = DateTimeOffset.UtcNow, error = error.ToString() }));
+            Volatile.Write(ref _error, Localization.Text("Message.VideoCaptureError") + error.Message);
+        }
+        finally
+        {
+            await CloseLogWriterAsync();
+            _pipe?.Dispose();
+        }
     }
 
     private static void TryCloseInput(Process? process)
@@ -221,14 +263,57 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
             return false;
         }
         if (bytes == 0) return false;
-        await _pipe.WriteAsync(first.AsMemory(0, bytes), _cancel.Token);
+        await _pipe!.WriteAsync(first.AsMemory(0, bytes), _cancel.Token);
         Volatile.Write(ref _monitor, monitor);
         _recovering = false;
         return true;
     }
 
+    private Task<bool> PumpPacketStreamAsync(
+        Process process,
+        VideoPacketReader reader,
+        Stream video,
+        Action<ReadOnlySpan<byte>, long, bool, MediaVideoCodec> onPacket,
+        string log) =>
+        VideoPacketReader.PumpAsync(
+            reader,
+            video,
+            onPacket,
+            terminateWorker: () => CaptureProcesses.TryKill(process),
+            onStreamError: error => _stopping
+                ? Task.CompletedTask
+                : WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "packet-stream-error", utc = DateTimeOffset.UtcNow, error = error.Message })),
+            cancellationToken: _cancel.Token);
+
+    private Task<(ReadOnlyMemory<byte> Payload, long Pts100ns, bool IsKeyframe, MediaVideoCodec Codec)?> ResumePacketStreamAsync(
+        Process process,
+        VideoPacketReader reader,
+        Stream video,
+        CaptureMonitor monitor,
+        TimeSpan remaining,
+        string log)
+    {
+        TimeSpan timeout = remaining <= TimeSpan.Zero
+            ? TimeSpan.Zero
+            : TimeSpan.FromSeconds(Math.Min(8, remaining.TotalSeconds));
+        return VideoPacketReader.ResumeToKeyframeAsync(
+            reader,
+            video,
+            timeout,
+            terminateWorker: () => CaptureProcesses.TryKill(process),
+            onKeyframe: () =>
+            {
+                Volatile.Write(ref _monitor, monitor);
+                _recovering = false;
+            },
+            onStreamError: error =>
+                WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "packet-resume-error", utc = DateTimeOffset.UtcNow, error = error.Message })),
+            cancellationToken: _cancel.Token);
+    }
+
     private async Task ReadErrorsAsync(Process process, string log)
     {
+        long lastWorkerSkipped = 0;
         while (await process.StandardError.ReadLineAsync() is string line)
         {
             if (line.StartsWith("{\"capture\":\"started\"", StringComparison.Ordinal) && double.IsNaN(FirstFrameSeconds))
@@ -240,6 +325,10 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
                         Volatile.Write(ref _firstFrameSeconds, seconds);
                 }
                 catch (JsonException) { }
+            }
+            else
+            {
+                VideoPacketReader.TryRecordSkippedFrames(line, ref lastWorkerSkipped, ref _duplicatedFrames);
             }
             if (line.Length > 2000) line = line[..2000];
             if (line.StartsWith("capture-error:", StringComparison.Ordinal))
@@ -318,7 +407,7 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
         try { await _task.WaitAsync(TimeSpan.FromSeconds(4)); }
         catch (TimeoutException)
         {
-            _cancel.Cancel(); _pipe.Dispose();
+            _cancel.Cancel(); _pipe?.Dispose();
             Process? running;
             lock (_gate) running = _process;
             CaptureProcesses.TryKill(running);

@@ -21,7 +21,7 @@ static void dx(HRESULT hr){if(FAILED(hr))throw std::runtime_error("DirectX="+std
 static void nv(NVENCSTATUS status){if(status!=NV_ENC_SUCCESS)throw std::runtime_error("NVENC="+std::to_string(status));}
 static long long tick(){LARGE_INTEGER value;QueryPerformanceCounter(&value);return value.QuadPart;}
 #include "NvEncoder.h"
-#include "TransportStream.h"
+#include "VideoPacketStream.h"
 static void require(bool value,const char* message){if(!value)throw std::runtime_error(message);}
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
@@ -33,7 +33,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
         auto image=[&](unsigned char y){std::vector<unsigned char> pixels(256*256*3/2,128);std::fill(pixels.begin(),pixels.begin()+256*256,y);
             D3D11_TEXTURE2D_DESC desc={};desc.Width=desc.Height=256;desc.ArraySize=desc.MipLevels=1;desc.Format=DXGI_FORMAT_NV12;desc.SampleDesc.Count=1;
             D3D11_SUBRESOURCE_DATA data={pixels.data(),256,0};ComPtr<ID3D11Texture2D> texture;dx(device->CreateTexture2D(&desc,&data,&texture));return texture;};
-        auto white=image(235),black=image(16);TransportStream transport;std::vector<ImageTiming> timings;
+        auto white=image(235),black=image(16);VideoPacketStream transport(VideoPacketStream::codecH264);std::vector<ImageTiming> timings;
         std::mutex gate;std::condition_variable changed;bool entered=false,release=false;
         std::atomic<int> delivered=0;
         Encoder encoder(device.Get(),256,256,120,(double)hz.QuadPart,
@@ -77,22 +77,38 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
         require(codecs[1].codec==VideoCodec::Hevc,"FAIL: missing HEVC capability entry");
         require(codecs[2].codec==VideoCodec::Av1,"FAIL: missing AV1 capability entry");
 
-        // TransportStream rejects unsupported/AV1 stream types cleanly.
-        bool tsRejectedAv1=false;
-        try{TransportStream invalidTs(0);}
-        catch(const std::invalid_argument&){tsRejectedAv1=true;}
-        require(tsRejectedAv1,"FAIL: legacy TransportStream did not reject unsupported stream type");
+        // VideoPacketStream validates codecs and supports AV1 with >27h 64-bit timestamps.
+        bool invalidCodecRejected=false;
+        try{VideoPacketStream invalidStream(0);}
+        catch(const std::invalid_argument&){invalidCodecRejected=true;}
+        require(invalidCodecRejected,"FAIL: VideoPacketStream did not reject unsupported codec");
+        {
+            HANDLE readPipe=nullptr,writePipe=nullptr;
+            require(CreatePipe(&readPipe,&writePipe,nullptr,65536)!=0,"FAIL: AV1 RWP1 pipe failed");
+            VideoPacketStream av1Stream(VideoPacketStream::codecAv1,writePipe);
+            const uint64_t ptsOver27h=28ULL*3600ULL*10000000ULL+987654321ULL;
+            const unsigned char av1Payload[4]={0x12,0x00,0x0a,0x0f};
+            av1Stream.frame(av1Payload,sizeof(av1Payload),ptsOver27h,true);
+            CloseHandle(writePipe);
+            unsigned char frameBytes[24]={};DWORD got=0;
+            require(ReadFile(readPipe,frameBytes,sizeof(frameBytes),&got,nullptr)&&got==sizeof(frameBytes),"FAIL: AV1 RWP1 short read");
+            CloseHandle(readPipe);
+            require(frameBytes[0]=='R'&&frameBytes[1]=='W'&&frameBytes[2]=='P'&&frameBytes[3]=='1',"FAIL: AV1 RWP1 magic mismatch");
+            require(frameBytes[4]==VideoPacketStream::codecAv1&&frameBytes[5]==1&&frameBytes[6]==0&&frameBytes[7]==0,"FAIL: AV1 RWP1 header flags mismatch");
+            uint64_t parsedPts=0;for(size_t i=0;i<8;i++)parsedPts|=(uint64_t)frameBytes[8+i]<<(i*8);
+            require(parsedPts==ptsOver27h,"FAIL: AV1 RWP1 64-bit timestamp mismatch");
+            uint32_t parsedSize=0;for(size_t i=0;i<4;i++)parsedSize|=(uint32_t)frameBytes[16+i]<<(i*8);
+            require(parsedSize==sizeof(av1Payload),"FAIL: AV1 RWP1 payload size mismatch");
+            require(std::equal(av1Payload,av1Payload+sizeof(av1Payload),frameBytes+20),"FAIL: AV1 RWP1 payload mismatch");
+        }
 
-        // Verify HEVC hardware encode and PMT stream_type 0x24 when supported.
+        // Verify HEVC hardware encode emits valid RWP1 packets with codec=2 when supported.
         bool hevcTested=false;
         if(codecs[1].supported){
             require(codecs[1].maxWidth>=256&&codecs[1].maxWidth<=8192&&codecs[1].maxHeight>=256&&codecs[1].maxHeight<=8192,"FAIL: unexpected HEVC caps");
             HANDLE readPipe=nullptr,writePipe=nullptr;
-            require(CreatePipe(&readPipe,&writePipe,nullptr,4*1024*1024)!=0,"FAIL: HEVC TS pipe failed");
-            HANDLE originalOut=GetStdHandle(STD_OUTPUT_HANDLE);
-            SetStdHandle(STD_OUTPUT_HANDLE,writePipe);
-            TransportStream hevcTransport(TransportStream::streamTypeHevc);
-            SetStdHandle(STD_OUTPUT_HANDLE,originalOut);
+            require(CreatePipe(&readPipe,&writePipe,nullptr,4*1024*1024)!=0,"FAIL: HEVC RWP1 pipe failed");
+            VideoPacketStream hevcTransport(VideoPacketStream::codecHevc,writePipe);
             std::atomic<int> hevcPackets=0,hevcKeyframes=0;
             {
                 Encoder hevcEncoder(device.Get(),256,256,60,(double)hz.QuadPart,
@@ -106,20 +122,30 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
                 hevcEncoder.finish();
             }
             CloseHandle(writePipe);
-            std::vector<unsigned char> tsBytes;
+            std::vector<unsigned char> packetBytes;
             unsigned char buf[4096];DWORD got=0;
-            while(ReadFile(readPipe,buf,sizeof(buf),&got,nullptr)&&got>0)tsBytes.insert(tsBytes.end(),buf,buf+got);
+            while(ReadFile(readPipe,buf,sizeof(buf),&got,nullptr)&&got>0)packetBytes.insert(packetBytes.end(),buf,buf+got);
             CloseHandle(readPipe);
             require(hevcPackets==6&&hevcKeyframes>=1,"FAIL: HEVC encoder did not produce expected packets/keyframe");
-            require(tsBytes.size()>=376&&tsBytes.size()%188==0,"FAIL: HEVC TS output misaligned");
-            bool foundHevcPmt=false;
-            for(size_t offset=0;offset+188<=tsBytes.size();offset+=188){
-                const int pid=((tsBytes[offset+1]&0x1f)<<8)|tsBytes[offset+2];
-                if(pid==0x20&&tsBytes[offset]==0x47&&tsBytes[offset+5]==0x02&&tsBytes[offset+17]==TransportStream::streamTypeHevc){
-                    foundHevcPmt=true;break;
-                }
+            size_t offset=0;int parsedPackets=0,parsedKeyframes=0;uint64_t lastPts=0;
+            while(offset<packetBytes.size()){
+                require(offset+VideoPacketStream::headerBytes<=packetBytes.size(),"FAIL: truncated HEVC RWP1 header");
+                const unsigned char* h=packetBytes.data()+offset;
+                require(h[0]=='R'&&h[1]=='W'&&h[2]=='P'&&h[3]=='1',"FAIL: invalid HEVC RWP1 magic");
+                require(h[4]==VideoPacketStream::codecHevc,"FAIL: HEVC RWP1 codec mismatch");
+                require(h[6]==0&&h[7]==0,"FAIL: HEVC RWP1 reserved bytes non-zero");
+                const bool isKey=(h[5]&VideoPacketStream::flagKeyframe)!=0;
+                uint64_t pts=0;for(size_t i=0;i<8;i++)pts|=(uint64_t)h[8+i]<<(i*8);
+                uint32_t size=0;for(size_t i=0;i<4;i++)size|=(uint32_t)h[16+i]<<(i*8);
+                require(size>0&&size<=VideoPacketStream::maxPayloadBytes,"FAIL: HEVC RWP1 payload size out of range");
+                require(offset+VideoPacketStream::headerBytes+size<=packetBytes.size(),"FAIL: truncated HEVC RWP1 payload");
+                if(parsedPackets>0)require(pts>lastPts,"FAIL: HEVC RWP1 PTS not strictly increasing");
+                lastPts=pts;
+                if(isKey)parsedKeyframes++;
+                parsedPackets++;
+                offset+=VideoPacketStream::headerBytes+size;
             }
-            require(foundHevcPmt,"FAIL: HEVC TS PMT missing stream_type 0x24");
+            require(offset==packetBytes.size()&&parsedPackets==6&&parsedKeyframes>=1,"FAIL: HEVC RWP1 packet stream mismatch");
             if(codecs[1].maxWidth>=5120&&codecs[1].maxHeight>=1440){
                 std::vector<unsigned char> widePixels(5120*1440*3/2,128);
                 D3D11_TEXTURE2D_DESC wideDesc={};wideDesc.Width=5120;wideDesc.Height=1440;wideDesc.ArraySize=wideDesc.MipLevels=1;wideDesc.Format=DXGI_FORMAT_NV12;wideDesc.SampleDesc.Count=1;

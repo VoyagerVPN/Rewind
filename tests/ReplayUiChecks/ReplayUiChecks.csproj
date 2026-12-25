@@ -6,6 +6,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/Rewind.Core/Rewind.Core.csproj" />
+    <Compile Include="../../src/ReplayUi/MediaCoreNative.cs" Link="Linked/MediaCoreNative.cs" />
+    <Compile Include="../../src/ReplayUi/VideoPacketReader.cs" Link="Linked/VideoPacketReader.cs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />

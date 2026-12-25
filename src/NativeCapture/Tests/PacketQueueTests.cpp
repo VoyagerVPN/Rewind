@@ -14,7 +14,7 @@
 #include <cstdio>
 #include <algorithm>
 #include "PacketQueue.h"
-#include "TransportStream.h"
+#include "VideoPacketStream.h"
 using namespace std::chrono_literals;
 static void require(bool v,const char* message){if(!v)throw std::runtime_error(message);}
 static void slowReceiver(){
@@ -111,10 +111,10 @@ static void packetCountLimit(){
     auto full=output.snapshot();release=true;output.finish();
     require(rejected&&full.pending==256&&full.bytes==256&&output.snapshot().delivered==256,"FAIL: tiny packets bypassed queue object limit");
 }
-static void blockedTransportStream(){
-    HANDLE reader=nullptr,writer=nullptr;require(CreatePipe(&reader,&writer,nullptr,4096)!=0,"TS pipe creation failed");
-    HANDLE original=GetStdHandle(STD_OUTPUT_HANDLE);require(SetStdHandle(STD_OUTPUT_HANDLE,writer)!=0,"TS stdout redirect failed");
-    TransportStream transport;SetStdHandle(STD_OUTPUT_HANDLE,original);std::atomic<bool> entered=false;
+static void blockedVideoPacketStream(){
+    HANDLE reader=nullptr,writer=nullptr;require(CreatePipe(&reader,&writer,nullptr,4096)!=0,"Packet stream pipe creation failed");
+    HANDLE original=GetStdHandle(STD_OUTPUT_HANDLE);require(SetStdHandle(STD_OUTPUT_HANDLE,writer)!=0,"Packet stream stdout redirect failed");
+    VideoPacketStream transport(VideoPacketStream::codecHevc);SetStdHandle(STD_OUTPUT_HANDLE,original);std::atomic<bool> entered=false;
     bool rejected=false;auto before=std::chrono::steady_clock::now();
     {
         PacketQueue output(2*1024*1024,10000000,50ms,[&](const Packet& packet,const std::atomic<bool>& stop){entered=true;transport.frame(packet.bytes.data(),packet.bytes.size(),packet.pts,packet.key,&stop);});
@@ -122,7 +122,7 @@ static void blockedTransportStream(){
         try{output.finish();}catch(const std::runtime_error&){rejected=true;}
     }
     auto elapsed=std::chrono::steady_clock::now()-before;CloseHandle(writer);CloseHandle(reader);
-    require(rejected&&elapsed<300ms,"FAIL: product TS transport could not cancel blocked pipe");
+    require(rejected&&elapsed<300ms,"FAIL: VideoPacketStream could not cancel blocked pipe");
 }
 static void sharedDrainDeadline(){
     std::atomic<bool> entered=false;
@@ -131,25 +131,70 @@ static void sharedDrainDeadline(){
     auto before=std::chrono::steady_clock::now();bool rejected=false;try{output.finish();}catch(const std::runtime_error&){rejected=true;}
     require(rejected&&std::chrono::steady_clock::now()-before<70ms,"FAIL: finish reset an existing transport drain deadline");
 }
-static void transportStreamFraming(){
-    HANDLE reader=nullptr,writer=nullptr;require(CreatePipe(&reader,&writer,nullptr,65536)!=0,"TS framing pipe failed");
-    HANDLE original=GetStdHandle(STD_OUTPUT_HANDLE);require(SetStdHandle(STD_OUTPUT_HANDLE,writer)!=0,"TS framing stdout redirect failed");
-    TransportStream transport;SetStdHandle(STD_OUTPUT_HANDLE,original);
-    std::vector<unsigned char> payload(400);for(size_t i=0;i<payload.size();i++)payload[i]=(unsigned char)(i&0xff);
-    transport.frame(payload.data(),payload.size(),100000,true);
-    transport.frame(payload.data(),10,200000,false);
-    CloseHandle(writer);
-    std::vector<unsigned char> stream;unsigned char chunk[4096];DWORD got=0;
-    while(ReadFile(reader,chunk,sizeof(chunk),&got,nullptr)&&got)stream.insert(stream.end(),chunk,chunk+got);
-    CloseHandle(reader);
-    // Keyframe: PAT + PMT + ceil((400+14-176)/184)+1 = 2 + 3 = 5 packets. Non-keyframe: 1 packet. Total = 6 * 188.
-    require(stream.size()==6*188,"FAIL: unexpected TS packet count");
-    for(size_t p=0;p<6;p++)require(stream[p*188]==0x47,"FAIL: missing TS sync byte");
-    require(((stream[1]&0x1f)<<8|stream[2])==0,"FAIL: first packet is not PAT");
-    require(((stream[188+1]&0x1f)<<8|stream[188+2])==0x20,"FAIL: second packet is not PMT");
-    require(((stream[2*188+1]&0x1f)<<8|stream[2*188+2])==0x100,"FAIL: third packet is not video PID");
-    require(((stream[5*188+1]&0x1f)<<8|stream[5*188+2])==0x100,"FAIL: non-keyframe did not omit PAT/PMT");
-    require((stream[5*188+3]&0x0f)==3,"FAIL: video continuity counter mismatch");
+static void videoPacketStreamFraming(){
+    bool badCodecRejected=false;
+    try{VideoPacketStream invalid(0);}catch(const std::invalid_argument&){badCodecRejected=true;}
+    require(badCodecRejected,"FAIL: VideoPacketStream accepted codec 0");
+    badCodecRejected=false;
+    try{VideoPacketStream invalid(4);}catch(const std::invalid_argument&){badCodecRejected=true;}
+    require(badCodecRejected,"FAIL: VideoPacketStream accepted codec 4");
+
+    const uint8_t codecs[]={VideoPacketStream::codecH264,VideoPacketStream::codecHevc,VideoPacketStream::codecAv1};
+    // > 27 hours exceeds MPEG-TS 33-bit 90 kHz wraparound (~95,443.7 s).
+    const uint64_t ptsBase=28ULL*3600ULL*10000000ULL+1234567ULL;
+
+    for(size_t ci=0;ci<3;ci++){
+        const uint8_t codec=codecs[ci];
+        HANDLE reader=nullptr,writer=nullptr;require(CreatePipe(&reader,&writer,nullptr,65536)!=0,"RWP1 framing pipe failed");
+        HANDLE original=GetStdHandle(STD_OUTPUT_HANDLE);require(SetStdHandle(STD_OUTPUT_HANDLE,writer)!=0,"RWP1 framing stdout redirect failed");
+        VideoPacketStream transport(codec);SetStdHandle(STD_OUTPUT_HANDLE,original);
+
+        std::vector<unsigned char> payload1(400);for(size_t i=0;i<payload1.size();i++)payload1[i]=(unsigned char)((i+ci*17)&0xff);
+        std::vector<unsigned char> payload2(150*1024);for(size_t i=0;i<payload2.size();i++)payload2[i]=(unsigned char)((i*7+ci)&0xff);
+        const uint64_t pts1=ptsBase+ci*100000ULL;
+        const uint64_t pts2=pts1+83333ULL;
+
+        std::vector<unsigned char> stream;
+        std::thread readerThread([&]{
+            unsigned char chunk[4096];DWORD got=0;
+            while(ReadFile(reader,chunk,sizeof(chunk),&got,nullptr)&&got)stream.insert(stream.end(),chunk,chunk+got);
+        });
+
+        bool emptyRejected=false;
+        try{transport.frame(payload1.data(),0,pts1,true);}catch(const std::invalid_argument&){emptyRejected=true;}
+        require(emptyRejected,"FAIL: VideoPacketStream accepted empty payload");
+        bool oversizeRejected=false;
+        try{transport.frame(payload1.data(),VideoPacketStream::maxPayloadBytes+1,pts1,true);}catch(const std::invalid_argument&){oversizeRejected=true;}
+        require(oversizeRejected,"FAIL: VideoPacketStream accepted oversized payload");
+
+        transport.frame(payload1.data(),payload1.size(),pts1,true);
+        transport.frame(payload2.data(),payload2.size(),pts2,false);
+        CloseHandle(writer);
+        readerThread.join();
+        CloseHandle(reader);
+
+        auto verifyPacket=[&](size_t offset,const std::vector<unsigned char>& expectedPayload,uint64_t expectedPts,bool expectedKey){
+            require(offset+VideoPacketStream::headerBytes+expectedPayload.size()<=stream.size(),"FAIL: truncated RWP1 packet");
+            const unsigned char* h=stream.data()+offset;
+            require(h[0]=='R'&&h[1]=='W'&&h[2]=='P'&&h[3]=='1',"FAIL: invalid RWP1 magic bytes");
+            const uint32_t magic=(uint32_t)h[0]|((uint32_t)h[1]<<8)|((uint32_t)h[2]<<16)|((uint32_t)h[3]<<24);
+            require(magic==0x31505752U,"FAIL: invalid RWP1 little-endian magic");
+            require(h[4]==codec,"FAIL: RWP1 codec mismatch");
+            require(h[5]==(expectedKey?1:0),"FAIL: RWP1 flags mismatch");
+            require(h[6]==0&&h[7]==0,"FAIL: RWP1 reserved bytes non-zero");
+            uint64_t pts=0;for(size_t i=0;i<8;i++)pts|=(uint64_t)h[8+i]<<(i*8);
+            require(pts==expectedPts,"FAIL: RWP1 64-bit timestamp mismatch");
+            uint32_t size=0;for(size_t i=0;i<4;i++)size|=(uint32_t)h[16+i]<<(i*8);
+            require(size==expectedPayload.size(),"FAIL: RWP1 payload size mismatch");
+            require(std::equal(expectedPayload.begin(),expectedPayload.end(),stream.begin()+offset+VideoPacketStream::headerBytes),"FAIL: RWP1 payload bytes mismatch");
+            return offset+VideoPacketStream::headerBytes+expectedPayload.size();
+        };
+
+        size_t offset=0;
+        offset=verifyPacket(offset,payload1,pts1,true);
+        offset=verifyPacket(offset,payload2,pts2,false);
+        require(offset==stream.size(),"FAIL: unexpected trailing bytes in RWP1 stream");
+    }
 }
 static void bufferPoolReuseAndBounds(){
     std::mutex gate;std::condition_variable gateCv;bool blockConsumer=false;
@@ -195,6 +240,6 @@ static void bufferPoolReuseAndBounds(){
 }
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
-    try{slowReceiver();byteLimit();timeLimit();finishDeadline();sinkFailure();blockedPipe();delayedBlockingPipe();explicitAbort();inputContract();packetCountLimit();blockedTransportStream();sharedDrainDeadline();transportStreamFraming();bufferPoolReuseAndBounds();std::fprintf(stderr,"{\"slowReceiverIndependent\":true,\"orderedPackets\":4,\"tailDrained\":true,\"byteBudgetIncludesInFlight\":true,\"timeBudgetIncludesInFlight\":true,\"finishDeadline\":true,\"sinkErrorPropagated\":true,\"blockingWriteCancelled\":true,\"delayedWriteCancelled\":true,\"abortIsFailure\":true,\"inputContract\":true,\"packetCountBound\":true,\"productTsCancelled\":true,\"sharedDrainDeadline\":true,\"tsFraming\":true,\"bufferPoolBounded\":true}\n");return 0;}
+    try{slowReceiver();byteLimit();timeLimit();finishDeadline();sinkFailure();blockedPipe();delayedBlockingPipe();explicitAbort();inputContract();packetCountLimit();blockedVideoPacketStream();sharedDrainDeadline();videoPacketStreamFraming();bufferPoolReuseAndBounds();std::fprintf(stderr,"{\"slowReceiverIndependent\":true,\"orderedPackets\":4,\"tailDrained\":true,\"byteBudgetIncludesInFlight\":true,\"timeBudgetIncludesInFlight\":true,\"finishDeadline\":true,\"sinkErrorPropagated\":true,\"blockingWriteCancelled\":true,\"delayedWriteCancelled\":true,\"abortIsFailure\":true,\"inputContract\":true,\"packetCountBound\":true,\"productPacketStreamCancelled\":true,\"sharedDrainDeadline\":true,\"rwp1Framing\":true,\"bufferPoolBounded\":true}\n");return 0;}
     catch(const std::exception& error){std::fprintf(stderr,"%s\n",error.what());return 1;}
 }

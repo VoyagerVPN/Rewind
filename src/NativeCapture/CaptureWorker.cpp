@@ -32,7 +32,7 @@ static void nv(NVENCSTATUS status) { if (status != NV_ENC_SUCCESS) throw std::ru
 static long long tick() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 
 #include "NvEncoder.h"
-#include "TransportStream.h"
+#include "VideoPacketStream.h"
 #include "GpuTransform.h"
 #include "RenderCheck.h"
 #include "GpuVideoConvert.h"
@@ -141,10 +141,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         std::fprintf(stderr, "capture-error: Invalid video codec\n");
         return 2;
     }
-    if (codec == VideoCodec::Av1) {
-        std::fprintf(stderr, "capture-error: AV1 requires fMP4 transport and is not supported over legacy MPEG-TS\n");
-        return 2;
-    }
     if (codec == VideoCodec::H264 && (width > 4096 || height > 4096)) {
         std::fprintf(stderr, "capture-error: Capture resolution %dx%d exceeds H.264 maximum 4096x4096\n", width, height);
         return 2;
@@ -223,7 +219,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         dx(adapter->EnumOutputs((UINT)outputIndex, &output));
 
         std::atomic<bool> publishing = false;
-        TransportStream transport(codec == VideoCodec::Hevc ? TransportStream::streamTypeHevc : TransportStream::streamTypeH264);
+        const uint8_t packetCodec = codec == VideoCodec::Av1
+            ? VideoPacketStream::codecAv1
+            : (codec == VideoCodec::Hevc ? VideoPacketStream::codecHevc : VideoPacketStream::codecH264);
+        VideoPacketStream transport(packetCodec);
         Encoder encoder(device.Get(), (UINT)width, (UINT)height, fps, frequency,
             [&](const unsigned char* bytes, size_t size, uint64_t pts, bool key, const std::atomic<bool>& cancelled) {
                 if (publishing) transport.frame(bytes, size, pts, key, &cancelled);
