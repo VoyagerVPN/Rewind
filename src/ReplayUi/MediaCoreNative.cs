@@ -18,12 +18,30 @@ internal enum MediaCoreStatus
     Internal = -7
 }
 
+internal enum MediaVideoCodec
+{
+    H264 = 1,
+    Hevc = 2,
+    Av1 = 3
+}
+
 internal readonly record struct MediaProbeNativeResult(int DecodedFrames, double FirstFrameSeconds);
 
 internal readonly record struct MediaClipNativeInfo(int Width, int Height, double Fps, double DurationSeconds, int AudioStreamCount, bool ThumbnailWritten);
 
-// Нативная обёртка Rewind.MediaCore.dll (LGPL-3.0 libav*). Вызывается только из изолированных worker-процессов
-// для ненадёжных пользовательских файлов, чтобы сбой декодера не влиял на фоновую запись.
+internal readonly record struct MuxerVideoTrackSpec(MediaVideoCodec Codec, int Width, int Height, int Fps, int SegmentSeconds, string SegmentDirectory);
+
+internal readonly record struct MuxerAudioTrackSpec(int SourceSlot, string Name, int Bitrate = 192_000);
+
+internal readonly record struct ClosedSegmentNativeInfo(int TrackIndex, int Sequence, double StartSeconds, double EndSeconds, long Bytes, string Path);
+
+internal readonly record struct MuxerNativeStats(ulong EncodedVideoFrames, ulong EncodedAudioFrames, double LatestMediaSeconds);
+
+internal readonly record struct RemuxNativeResult(double DurationSeconds, int Width, int Height, double AvgFps, int AudioStreamCount, long InputBytes, long OutputBytes, bool HeaderReserved);
+
+// Нативная обёртка Rewind.MediaCore.dll (LGPL-3.0 libav*).
+// Операции над ненадёжными пользовательскими файлами вызываются только из изолированных worker-процессов;
+// муксинг и ремуксинг собственных сегментов записи работают напрямую в процессе записи.
 internal sealed partial class MediaCoreNative
 {
     private const uint LoadLibrarySearchDllLoadDir = 0x00000100;
@@ -40,6 +58,13 @@ internal sealed partial class MediaCoreNative
     private readonly AudioCloseDelegate _audioClose;
     private readonly ProbeVideoDelegate _probeVideo;
     private readonly InspectClipDelegate _inspectClip;
+    private readonly MuxerCreateDelegate _muxerCreate;
+    private readonly MuxerPushAudioDelegate _muxerPushAudio;
+    private readonly MuxerPushVideoDelegate _muxerPushVideo;
+    private readonly MuxerGetStatsDelegate _muxerGetStats;
+    private readonly MuxerFinishDelegate _muxerFinish;
+    private readonly MuxerCloseDelegate _muxerClose;
+    private readonly RemuxSegmentsDelegate _remuxSegments;
 
     public static MediaCoreNative Current => Instance.Value;
 
@@ -83,9 +108,16 @@ internal sealed partial class MediaCoreNative
             _audioClose = Bind<AudioCloseDelegate>("rewind_audio_decoder_close");
             _probeVideo = Bind<ProbeVideoDelegate>("rewind_media_probe_video");
             _inspectClip = Bind<InspectClipDelegate>("rewind_media_inspect_clip");
+            _muxerCreate = Bind<MuxerCreateDelegate>("rewind_muxer_create");
+            _muxerPushAudio = Bind<MuxerPushAudioDelegate>("rewind_muxer_push_audio_pcm");
+            _muxerPushVideo = Bind<MuxerPushVideoDelegate>("rewind_muxer_push_video_packet");
+            _muxerGetStats = Bind<MuxerGetStatsDelegate>("rewind_muxer_get_stats");
+            _muxerFinish = Bind<MuxerFinishDelegate>("rewind_muxer_finish");
+            _muxerClose = Bind<MuxerCloseDelegate>("rewind_muxer_close");
+            _remuxSegments = Bind<RemuxSegmentsDelegate>("rewind_remux_segments");
 
             int abi = _version();
-            if (abi != 1)
+            if (abi != 2)
                 throw new InvalidOperationException($"Unsupported Rewind.MediaCore ABI version: {abi}");
         }
         catch
@@ -200,6 +232,210 @@ internal sealed partial class MediaCoreNative
         }
     }
 
+    public SegmentMuxerHandle CreateSegmentMuxer(
+        IReadOnlyList<MuxerVideoTrackSpec> videoTracks,
+        IReadOnlyList<MuxerAudioTrackSpec> audioTracks,
+        Action<ClosedSegmentNativeInfo>? onSegmentClosed)
+    {
+        if (videoTracks.Count == 0)
+            throw new ArgumentException("At least one video track is required.", nameof(videoTracks));
+
+        var nativeVideos = new NativeMuxerVideoTrackSpec[videoTracks.Count];
+        var nativeAudios = audioTracks.Count > 0 ? new NativeMuxerAudioTrackSpec[audioTracks.Count] : [];
+        var allocations = new List<nint>(videoTracks.Count + audioTracks.Count);
+        byte[] errorBuffer = new byte[ErrorBufferCapacity];
+
+        NativeSegmentClosedCallback? callbackDelegate = null;
+        nint callbackPtr = 0;
+        if (onSegmentClosed is not null)
+        {
+            unsafe
+            {
+                callbackDelegate = (NativeClosedSegmentInfo* segment, nint _) =>
+                {
+                    if (segment == null) return;
+                    try
+                    {
+                        string path = segment->PathUtf8 != 0 ? Marshal.PtrToStringUTF8(segment->PathUtf8) ?? "" : "";
+                        onSegmentClosed(new ClosedSegmentNativeInfo(
+                            segment->TrackIndex,
+                            segment->Sequence,
+                            segment->StartSeconds,
+                            segment->EndSeconds,
+                            segment->Bytes,
+                            path));
+                    }
+                    catch
+                    {
+                        // Исключение C# не должно пересекать границу нативного вызова extern "C".
+                    }
+                };
+            }
+            callbackPtr = Marshal.GetFunctionPointerForDelegate(callbackDelegate);
+        }
+
+        try
+        {
+            for (int index = 0; index < videoTracks.Count; index++)
+            {
+                MuxerVideoTrackSpec spec = videoTracks[index];
+                nint dirPtr = Marshal.StringToCoTaskMemUTF8(spec.SegmentDirectory);
+                allocations.Add(dirPtr);
+                nativeVideos[index] = new NativeMuxerVideoTrackSpec
+                {
+                    Codec = (int)spec.Codec,
+                    Width = spec.Width,
+                    Height = spec.Height,
+                    Fps = spec.Fps,
+                    SegmentSeconds = spec.SegmentSeconds,
+                    SegmentDirUtf8 = dirPtr,
+                };
+            }
+            for (int index = 0; index < audioTracks.Count; index++)
+            {
+                MuxerAudioTrackSpec spec = audioTracks[index];
+                nint namePtr = Marshal.StringToCoTaskMemUTF8(spec.Name);
+                allocations.Add(namePtr);
+                nativeAudios[index] = new NativeMuxerAudioTrackSpec
+                {
+                    SourceSlot = spec.SourceSlot,
+                    NameUtf8 = namePtr,
+                    Bitrate = spec.Bitrate,
+                };
+            }
+
+            int status = _muxerCreate(
+                nativeVideos,
+                nativeVideos.Length,
+                nativeAudios.Length > 0 ? nativeAudios : null,
+                nativeAudios.Length,
+                callbackPtr,
+                0,
+                out nint handle,
+                errorBuffer,
+                errorBuffer.Length);
+            ThrowOnFailure(status, errorBuffer, "Segment muxer create failed");
+            return new SegmentMuxerHandle(this, handle, callbackDelegate);
+        }
+        finally
+        {
+            foreach (nint ptr in allocations)
+                if (ptr != 0) Marshal.FreeCoTaskMem(ptr);
+        }
+    }
+
+    internal void PushMuxerAudioPcm(nint handle, ReadOnlySpan<float> interleaved6Ch, int frameCount, long pts48kHz)
+    {
+        if (frameCount <= 0) return;
+        if (interleaved6Ch.Length < frameCount * 6)
+            throw new ArgumentException("Audio buffer is smaller than frameCount * 6.", nameof(interleaved6Ch));
+        byte[] errorBuffer = new byte[ErrorBufferCapacity];
+        int status;
+        unsafe
+        {
+            fixed (float* src = interleaved6Ch)
+            {
+                status = _muxerPushAudio(handle, src, frameCount, pts48kHz, errorBuffer, errorBuffer.Length);
+            }
+        }
+        ThrowOnFailure(status, errorBuffer, "Segment muxer push audio failed");
+    }
+
+    internal void PushMuxerVideoPacket(nint handle, int trackIndex, ReadOnlySpan<byte> payload, long pts100ns, bool isKeyframe)
+    {
+        if (payload.IsEmpty) return;
+        byte[] errorBuffer = new byte[ErrorBufferCapacity];
+        int status;
+        unsafe
+        {
+            fixed (byte* src = payload)
+            {
+                status = _muxerPushVideo(handle, trackIndex, src, payload.Length, pts100ns, isKeyframe ? 1 : 0, errorBuffer, errorBuffer.Length);
+            }
+        }
+        ThrowOnFailure(status, errorBuffer, "Segment muxer push video failed");
+    }
+
+    internal MuxerNativeStats GetMuxerStats(nint handle)
+    {
+        int status = _muxerGetStats(handle, out NativeMuxerStats stats);
+        if (status != (int)MediaCoreStatus.Ok)
+            throw new InvalidOperationException($"rewind_muxer_get_stats failed ({status}).");
+        return new MuxerNativeStats(stats.EncodedVideoFrames, stats.EncodedAudioFrames, stats.LatestMediaSeconds);
+    }
+
+    internal void FinishMuxer(nint handle)
+    {
+        byte[] errorBuffer = new byte[ErrorBufferCapacity];
+        int status = _muxerFinish(handle, errorBuffer, errorBuffer.Length);
+        ThrowOnFailure(status, errorBuffer, "Segment muxer finish failed");
+    }
+
+    internal void CloseMuxer(nint handle)
+    {
+        if (handle != 0) _muxerClose(handle);
+    }
+
+    public RemuxNativeResult RemuxSegments(
+        IReadOnlyList<string> segmentPaths,
+        string destinationMp4Path,
+        double targetDurationSeconds,
+        string? comment,
+        IReadOnlyList<string> audioTrackNames,
+        long reserveMoovBytes)
+    {
+        if (segmentPaths.Count == 0)
+            throw new ArgumentException("At least one segment path is required.", nameof(segmentPaths));
+
+        var segmentPtrs = new nint[segmentPaths.Count];
+        var audioNamePtrs = audioTrackNames.Count > 0 ? new nint[audioTrackNames.Count] : [];
+        nint destPtr = 0;
+        nint commentPtr = 0;
+        byte[] errorBuffer = new byte[ErrorBufferCapacity];
+        try
+        {
+            for (int index = 0; index < segmentPaths.Count; index++)
+                segmentPtrs[index] = Marshal.StringToCoTaskMemUTF8(segmentPaths[index]);
+            for (int index = 0; index < audioTrackNames.Count; index++)
+                audioNamePtrs[index] = Marshal.StringToCoTaskMemUTF8(audioTrackNames[index]);
+            destPtr = Marshal.StringToCoTaskMemUTF8(destinationMp4Path);
+            if (!string.IsNullOrEmpty(comment))
+                commentPtr = Marshal.StringToCoTaskMemUTF8(comment);
+
+            int status = _remuxSegments(
+                segmentPtrs,
+                segmentPtrs.Length,
+                destPtr,
+                targetDurationSeconds,
+                commentPtr,
+                audioNamePtrs.Length > 0 ? audioNamePtrs : null,
+                audioNamePtrs.Length,
+                reserveMoovBytes,
+                out NativeRemuxResult native,
+                errorBuffer,
+                errorBuffer.Length);
+            ThrowOnFailure(status, errorBuffer, "Segment remux failed");
+            return new RemuxNativeResult(
+                native.DurationSeconds,
+                native.Width,
+                native.Height,
+                native.AvgFps,
+                native.AudioStreamCount,
+                native.InputBytes,
+                native.OutputBytes,
+                native.HeaderReserved != 0);
+        }
+        finally
+        {
+            if (commentPtr != 0) Marshal.FreeCoTaskMem(commentPtr);
+            if (destPtr != 0) Marshal.FreeCoTaskMem(destPtr);
+            foreach (nint ptr in audioNamePtrs)
+                if (ptr != 0) Marshal.FreeCoTaskMem(ptr);
+            foreach (nint ptr in segmentPtrs)
+                if (ptr != 0) Marshal.FreeCoTaskMem(ptr);
+        }
+    }
+
     private static void ThrowOnFailure(int status, byte[] errorBuffer, string fallback)
     {
         if (status == (int)MediaCoreStatus.Ok) return;
@@ -255,6 +491,106 @@ internal sealed partial class MediaCoreNative
         }
     }
 
+    internal sealed class SegmentMuxerHandle : IDisposable
+    {
+        private readonly MediaCoreNative _native;
+        private readonly NativeSegmentClosedCallback? _callbackKeepAlive;
+        private nint _handle;
+
+        internal SegmentMuxerHandle(MediaCoreNative native, nint handle, NativeSegmentClosedCallback? callbackKeepAlive)
+        {
+            _native = native;
+            _handle = handle;
+            _callbackKeepAlive = callbackKeepAlive;
+        }
+
+        public void PushAudioPcm(ReadOnlySpan<float> interleaved6Ch, int frameCount, long pts48kHz)
+        {
+            nint handle = Volatile.Read(ref _handle);
+            ObjectDisposedException.ThrowIf(handle == 0, this);
+            _native.PushMuxerAudioPcm(handle, interleaved6Ch, frameCount, pts48kHz);
+        }
+
+        public void PushVideoPacket(int trackIndex, ReadOnlySpan<byte> payload, long pts100ns, bool isKeyframe)
+        {
+            nint handle = Volatile.Read(ref _handle);
+            ObjectDisposedException.ThrowIf(handle == 0, this);
+            _native.PushMuxerVideoPacket(handle, trackIndex, payload, pts100ns, isKeyframe);
+        }
+
+        public MuxerNativeStats GetStats()
+        {
+            nint handle = Volatile.Read(ref _handle);
+            ObjectDisposedException.ThrowIf(handle == 0, this);
+            return _native.GetMuxerStats(handle);
+        }
+
+        public void Finish()
+        {
+            nint handle = Volatile.Read(ref _handle);
+            ObjectDisposedException.ThrowIf(handle == 0, this);
+            _native.FinishMuxer(handle);
+        }
+
+        public void Dispose()
+        {
+            nint handle = Interlocked.Exchange(ref _handle, 0);
+            if (handle != 0) _native.CloseMuxer(handle);
+            GC.KeepAlive(_callbackKeepAlive);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMuxerAudioTrackSpec
+    {
+        public int SourceSlot;
+        public nint NameUtf8;
+        public int Bitrate;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMuxerVideoTrackSpec
+    {
+        public int Codec;
+        public int Width;
+        public int Height;
+        public int Fps;
+        public int SegmentSeconds;
+        public nint SegmentDirUtf8;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeClosedSegmentInfo
+    {
+        public int TrackIndex;
+        public int Sequence;
+        public double StartSeconds;
+        public double EndSeconds;
+        public long Bytes;
+        public nint PathUtf8;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMuxerStats
+    {
+        public ulong EncodedVideoFrames;
+        public ulong EncodedAudioFrames;
+        public double LatestMediaSeconds;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRemuxResult
+    {
+        public double DurationSeconds;
+        public int Width;
+        public int Height;
+        public double AvgFps;
+        public int AudioStreamCount;
+        public long InputBytes;
+        public long OutputBytes;
+        public int HeaderReserved;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeAudioSourceSpec
     {
@@ -303,6 +639,64 @@ internal sealed partial class MediaCoreNative
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int InspectClipDelegate(nint fileUtf8, nint thumbnailJpgUtf8, int maxThumbnailWidth, out NativeClipInfo outInfo, [Out] byte[] errorBuf, int errorBufSize);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal unsafe delegate void NativeSegmentClosedCallback(NativeClosedSegmentInfo* segment, nint userData);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int MuxerCreateDelegate(
+        [In] NativeMuxerVideoTrackSpec[] videoTracks,
+        int videoTrackCount,
+        [In] NativeMuxerAudioTrackSpec[]? audioTracks,
+        int audioTrackCount,
+        nint onSegmentClosed,
+        nint callbackUserData,
+        out nint outMuxer,
+        [Out] byte[] errorBuf,
+        int errorBufSize);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate int MuxerPushAudioDelegate(
+        nint muxer,
+        float* interleaved6Ch,
+        int frameCount,
+        long pts48kHz,
+        [Out] byte[] errorBuf,
+        int errorBufSize);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate int MuxerPushVideoDelegate(
+        nint muxer,
+        int trackIndex,
+        byte* data,
+        int size,
+        long pts100ns,
+        int isKeyframe,
+        [Out] byte[] errorBuf,
+        int errorBufSize);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int MuxerGetStatsDelegate(nint muxer, out NativeMuxerStats outStats);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int MuxerFinishDelegate(nint muxer, [Out] byte[] errorBuf, int errorBufSize);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void MuxerCloseDelegate(nint muxer);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int RemuxSegmentsDelegate(
+        [In] nint[] segmentPathsUtf8,
+        int segmentCount,
+        nint destinationMp4Utf8,
+        double targetDurationSeconds,
+        nint commentUtf8,
+        [In] nint[]? audioTrackNamesUtf8,
+        int audioTrackCount,
+        long reserveMoovBytes,
+        out NativeRemuxResult outResult,
+        [Out] byte[] errorBuf,
+        int errorBufSize);
 
     [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     private static partial nint LoadLibraryExW(string lpLibFileName, nint hFile, uint dwFlags);

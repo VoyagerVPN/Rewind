@@ -33,5 +33,11 @@ int main() {
         return 1;
     }
 
+    static_assert(sizeof(RewindMuxerAudioTrackSpec) == 24, "Unexpected RewindMuxerAudioTrackSpec ABI size");
+    static_assert(sizeof(RewindMuxerVideoTrackSpec) == 32, "Unexpected RewindMuxerVideoTrackSpec ABI size");
+    static_assert(sizeof(RewindClosedSegmentInfo) == 40, "Unexpected RewindClosedSegmentInfo ABI size");
+    static_assert(sizeof(RewindMuxerStats) == 24, "Unexpected RewindMuxerStats ABI size");
+    static_assert(sizeof(RewindRemuxResult) == 56, "Unexpected RewindRemuxResult ABI size");
+
     return 0;
 }

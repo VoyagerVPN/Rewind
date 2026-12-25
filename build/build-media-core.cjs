@@ -183,7 +183,7 @@ async function build() {
       '/nologo', '/c', '/std:c++20', '/O2', '/EHsc', '/MT',
       '/W4', '/WX', '/permissive-', '/utf-8', '/sdl', '/guard:cf',
       '/DREWIND_MEDIA_CORE_EXPORTS',
-      '/Zi', '/Fd' + path.join(objDir, 'Rewind.MediaCore.vc.pdb'),
+      '/Zi', '/FS', '/Fd' + path.join(objDir, 'Rewind.MediaCore.vc.pdb'),
       '/external:anglebrackets', '/external:W0', '/external:I', ffmpegInclude,
       '/I', sourceDir,
       '/Fo' + objPath,

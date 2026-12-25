@@ -31,6 +31,17 @@ struct AvFormatInputDeleter {
 };
 using AvFormatInputPtr = std::unique_ptr<AVFormatContext, AvFormatInputDeleter>;
 
+struct AvFormatOutputDeleter {
+    void operator()(AVFormatContext* ctx) const noexcept {
+        if (!ctx) return;
+        if (ctx->pb && !(ctx->oformat && (ctx->oformat->flags & AVFMT_NOFILE))) {
+            avio_closep(&ctx->pb);
+        }
+        avformat_free_context(ctx);
+    }
+};
+using AvFormatOutputPtr = std::unique_ptr<AVFormatContext, AvFormatOutputDeleter>;
+
 struct AvCodecContextDeleter {
     void operator()(AVCodecContext* ctx) const noexcept {
         if (ctx) avcodec_free_context(&ctx);

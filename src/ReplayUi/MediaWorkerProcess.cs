@@ -58,8 +58,11 @@ internal sealed class MediaWorkerProcess : IAsyncDisposable
 
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             deadline.CancelAfter(timeout);
+            cancellation.ThrowIfCancellationRequested();
+            bool commandSent = false;
             try
             {
+                commandSent = true;
                 await session.Writer.WriteLineAsync(JsonSerializer.Serialize(command).AsMemory(), deadline.Token).ConfigureAwait(false);
                 string? line = await session.Reader.ReadLineAsync(deadline.Token).ConfigureAwait(false);
                 if (line is null)
@@ -69,6 +72,12 @@ internal sealed class MediaWorkerProcess : IAsyncDisposable
                 if (response.Id != id)
                     throw new InvalidDataException("Media worker response id mismatch.");
                 return response;
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                if (commandSent)
+                    ResetSessionLocked();
+                throw;
             }
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
             {

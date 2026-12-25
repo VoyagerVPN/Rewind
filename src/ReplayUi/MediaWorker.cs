@@ -92,6 +92,10 @@ internal static partial class MediaWorker
         {
             return new MediaWorkerResponse(command.Id, false, ErrorKind: "not-found", Error: error.Message);
         }
+        catch (ArgumentException error)
+        {
+            return new MediaWorkerResponse(command.Id, false, ErrorKind: "invalid-arg", Error: error.Message);
+        }
         catch (InvalidDataException error)
         {
             return new MediaWorkerResponse(command.Id, false, ErrorKind: "invalid-data", Error: error.Message);
