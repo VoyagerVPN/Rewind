@@ -308,6 +308,9 @@ internal static partial class MediaWorker
 
         state.CloseDecoder();
 
+        if (FindMissingAudioSlot(slots) is string missingFile)
+            throw new FileNotFoundException(Localization.Text("Message.TheReplayFileIsUnavailable"), missingFile);
+
         if (!string.Equals(state.PcmPipeName, command.PcmPipeName, StringComparison.Ordinal) ||
             !state.IsPipeConnected)
         {
@@ -337,21 +340,37 @@ internal static partial class MediaWorker
             ? Math.Max(0, position)
             : 0;
 
-        MediaCoreNative.AudioDecoderHandle decoder = MediaCoreNative.Current.OpenAudioDecoder(nativeSlots);
+        MediaCoreNative.AudioDecoderHandle? decoder = null;
         try
         {
+            decoder = MediaCoreNative.Current.OpenAudioDecoder(nativeSlots);
             if (startSeconds > 0)
                 decoder.Seek(startSeconds);
             state.Decoder = decoder;
+            decoder = null;
         }
-        catch
+        catch (IOException error) when (error is not FileNotFoundException && FindMissingAudioSlot(slots) is string missingSlot)
         {
-            decoder.Dispose();
-            throw;
+            throw new FileNotFoundException(Localization.Text("Message.TheReplayFileIsUnavailable"), missingSlot, error);
+        }
+        finally
+        {
+            decoder?.Dispose();
         }
 
         state.StartStream(command.Id, command.DurationSeconds, cancellation);
         return new MediaWorkerResponse(command.Id, true, PositionSeconds: startSeconds);
+    }
+
+    private static string? FindMissingAudioSlot(MediaAudioSlotDto[] slots)
+    {
+        for (int index = 0; index < slots.Length; index++)
+        {
+            string? file = slots[index].File;
+            if (!string.IsNullOrEmpty(file) && !File.Exists(file))
+                return file;
+        }
+        return null;
     }
 
     private static MediaWorkerResponse HandleAudioSeek(

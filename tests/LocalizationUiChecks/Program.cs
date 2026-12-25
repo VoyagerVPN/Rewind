@@ -33,6 +33,11 @@ internal static class Program
             RunCaptureValidation(validateDirectory);
             return;
         }
+        if (args is ["--media-worker-errors"])
+        {
+            CheckMediaWorkerMissingFileErrorKinds();
+            return;
+        }
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         RewindThemeHelper.EnsureLoaded(app);
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
@@ -111,6 +116,7 @@ internal static class Program
             CheckVideoWorkerLanguage("ru", null, "Видеоплеер не смог завершить действие");
             CheckVideoWorkerLanguage("en", "ru", "Видеоплеер не смог завершить действие");
             CheckVideoWorkerLanguage("ru", "en", "The video player could not complete the action");
+            CheckMediaWorkerMissingFileErrorKinds();
         }
         finally { app.Shutdown(); Directory.Delete(directory, true); }
     }
@@ -317,5 +323,131 @@ internal static class Program
             Console.WriteLine("PASS video_worker_applies_language_changes_before_errors");
         }
         finally { if (!worker.HasExited) { worker.Kill(entireProcessTree: true); worker.WaitForExit(); } }
+    }
+
+    private static void CheckMediaWorkerMissingFileErrorKinds()
+    {
+        string tempDirectory = Path.Combine(Path.GetTempPath(), "rewind-media-worker-errors-" + Guid.NewGuid().ToString("N"));
+        string unicodeDirectory = Path.Combine(tempDirectory, "нет-файла");
+        Directory.CreateDirectory(tempDirectory);
+        string missingPath = Path.Combine(tempDirectory, "nope.mp4");
+        string unicodeMissingPath = Path.Combine(unicodeDirectory, "клип.mp4");
+        string corruptPath = Path.Combine(tempDirectory, "corrupt.mp4");
+        File.WriteAllText(corruptPath, "not a valid media container");
+
+        string controlPipeName = "rewind-media-check-" + Guid.NewGuid().ToString("N");
+        string pcmPipeName = "rewind-media-pcm-check-" + Guid.NewGuid().ToString("N");
+        using var controlPipe = new NamedPipeServerStream(controlPipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        using var pcmPipe = new NamedPipeServerStream(pcmPipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        Task pcmConnect = pcmPipe.WaitForConnectionAsync();
+        _ = pcmConnect.ContinueWith(static task => _ = task.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+        var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Rewind.exe"))
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        start.ArgumentList.Add("--media-worker");
+        start.ArgumentList.Add(controlPipeName);
+        start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        start.Environment["REWIND_UI_LANGUAGE"] = "en";
+        using Process worker = Process.Start(start) ?? throw new InvalidOperationException("Could not start the test media worker.");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            controlPipe.WaitForConnectionAsync(timeout.Token).GetAwaiter().GetResult();
+            using var reader = new StreamReader(controlPipe, leaveOpen: true);
+            using var writer = new StreamWriter(controlPipe, leaveOpen: true) { AutoFlush = true };
+
+            string SendAndAssertError(object command, string expectedKind, out string errorMessage)
+            {
+                writer.WriteLine(JsonSerializer.Serialize(command));
+                string line = reader.ReadLineAsync(timeout.Token).AsTask().GetAwaiter().GetResult()
+                    ?? throw new InvalidOperationException("Media worker closed without a response.");
+                using JsonDocument response = JsonDocument.Parse(line);
+                JsonElement root = response.RootElement;
+                if (root.GetProperty("Ok").GetBoolean())
+                    throw new InvalidOperationException("Expected media worker error response: " + line);
+                string actualKind = root.GetProperty("ErrorKind").GetString() ?? string.Empty;
+                if (!string.Equals(actualKind, expectedKind, StringComparison.Ordinal))
+                    throw new InvalidOperationException($"Expected ErrorKind '{expectedKind}', got '{actualKind}': {line}");
+                errorMessage = root.GetProperty("Error").GetString() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(errorMessage))
+                    throw new InvalidOperationException("Media worker error message must not be empty: " + line);
+                return line;
+            }
+
+            SendAndAssertError(new { Id = 1, Kind = "probe", File = missingPath, PositionSeconds = 0.0, WindowSeconds = 0.5 }, "not-found", out string probeError);
+            SendAndAssertError(new { Id = 2, Kind = "find-next", File = missingPath, PositionSeconds = 0.0, DurationSeconds = 10.0, WindowSeconds = 0.5 }, "not-found", out string findNextError);
+            SendAndAssertError(new { Id = 3, Kind = "inspect", File = missingPath }, "not-found", out string inspectError);
+            SendAndAssertError(new { Id = 4, Kind = "inspect", File = unicodeMissingPath }, "not-found", out string unicodeInspectError);
+            SendAndAssertError(new { Id = 5, Kind = "inspect", File = tempDirectory }, "not-found", out string directoryInspectError);
+            SendAndAssertError(
+                new
+                {
+                    Id = 6,
+                    Kind = "audio-open",
+                    PcmPipeName = "rewind-unused-pipe-" + Guid.NewGuid().ToString("N"),
+                    PositionSeconds = 0.0,
+                    AudioSlots = new object[]
+                    {
+                        new { File = missingPath, StreamOrdinal = 0 },
+                        new { File = (string?)null, StreamOrdinal = 0 },
+                        new { File = (string?)null, StreamOrdinal = 0 },
+                    },
+                },
+                "not-found",
+                out string audioSlot0Error);
+            SendAndAssertError(
+                new
+                {
+                    Id = 7,
+                    Kind = "audio-open",
+                    PcmPipeName = pcmPipeName,
+                    PositionSeconds = 0.0,
+                    AudioSlots = new object[]
+                    {
+                        new { File = (string?)null, StreamOrdinal = 0 },
+                        new { File = "", StreamOrdinal = 0 },
+                        new { File = unicodeMissingPath, StreamOrdinal = 0 },
+                    },
+                },
+                "not-found",
+                out string audioSlot2Error);
+
+            string[] missingErrors = [probeError, findNextError, inspectError, unicodeInspectError, directoryInspectError, audioSlot0Error, audioSlot2Error];
+            if (missingErrors.Any(message => !string.Equals(message, probeError, StringComparison.Ordinal)))
+                throw new InvalidOperationException("Media worker missing-file error messages diverged: " + string.Join(" | ", missingErrors));
+
+            // Existing corrupt media files must still report invalid-data rather than not-found.
+            SendAndAssertError(new { Id = 8, Kind = "inspect", File = corruptPath }, "invalid-data", out _);
+            SendAndAssertError(new { Id = 9, Kind = "probe", File = corruptPath, PositionSeconds = 0.0, WindowSeconds = 0.5 }, "invalid-data", out _);
+            SendAndAssertError(
+                new
+                {
+                    Id = 10,
+                    Kind = "audio-open",
+                    PcmPipeName = pcmPipeName,
+                    PositionSeconds = 0.0,
+                    AudioSlots = new object[]
+                    {
+                        new { File = corruptPath, StreamOrdinal = 0 },
+                        new { File = (string?)null, StreamOrdinal = 0 },
+                        new { File = (string?)null, StreamOrdinal = 0 },
+                    },
+                },
+                "invalid-data",
+                out _);
+
+            writer.WriteLine(JsonSerializer.Serialize(new { Id = 11, Kind = "close" }));
+            string closeLine = reader.ReadLineAsync(timeout.Token).AsTask().GetAwaiter().GetResult()
+                ?? throw new InvalidOperationException("Media worker closed without responding to close.");
+            using JsonDocument closeResponse = JsonDocument.Parse(closeLine);
+            if (!closeResponse.RootElement.GetProperty("Ok").GetBoolean())
+                throw new InvalidOperationException("Media worker close command failed: " + closeLine);
+            Console.WriteLine("PASS media_worker_missing_file_error_kinds");
+        }
+        finally
+        {
+            if (!worker.HasExited) { worker.Kill(entireProcessTree: true); worker.WaitForExit(); }
+            try { Directory.Delete(tempDirectory, recursive: true); } catch (IOException) { }
+        }
     }
 }
