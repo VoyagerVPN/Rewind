@@ -23,6 +23,8 @@ const NVENC_HEADER_SHA256 = '4fe4094541ef0f8a13249d97a8692dc5f835a6e9dd42eeadb3e
 const SHADER_SPECS = [
   { file: 'Transform.hlsl', entry: 'vs', profile: 'vs_5_0', variable: 'g_transformVsShader' },
   { file: 'Transform.hlsl', entry: 'ps', profile: 'ps_5_0', variable: 'g_transformPsShader' },
+  { file: 'Transform.hlsl', entry: 'psTransformY', profile: 'ps_5_0', variable: 'g_transformPsYShader' },
+  { file: 'Transform.hlsl', entry: 'psTransformUV', profile: 'ps_5_0', variable: 'g_transformPsUVShader' },
   { file: 'VideoConvert.hlsl', entry: 'vs', profile: 'vs_5_0', variable: 'g_videoConvertVsShader' },
   { file: 'VideoConvert.hlsl', entry: 'psY', profile: 'ps_5_0', variable: 'g_videoConvertPsYShader' },
   { file: 'VideoConvert.hlsl', entry: 'psUV', profile: 'ps_5_0', variable: 'g_videoConvertPsUVShader' },

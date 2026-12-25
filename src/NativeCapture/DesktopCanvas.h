@@ -28,7 +28,7 @@ class DesktopCanvas {
     DXGI_OUTPUT_DESC incomingDisplay = {}, display = {};
     DXGI_OUTDUPL_DESC incomingInfo = {}, info = {};
     GpuTransform transform;
-    std::unique_ptr<GpuVideoConvert> conversion;
+    bool outputNv12 = false;
     std::atomic<bool>& stopping;
     std::mutex mutex;
     std::condition_variable ready;
@@ -206,9 +206,8 @@ public:
     };
 
     DesktopCanvas(ID3D11Device* d, ID3D11DeviceContext* c, IDXGIOutput* o, UINT width, UINT height, double hz, std::atomic<bool>& stop, bool nv12 = false, int targetFps = 60)
-        : device(d), context(c), output(o), transform(d, c, width, height), stopping(stop), frequency(hz), fps(targetFps) {
+        : device(d), context(c), output(o), transform(d, c, width, height), outputNv12(nv12), stopping(stop), frequency(hz), fps(targetFps) {
         try {
-            if (nv12) conversion = std::make_unique<GpuVideoConvert>(d, c, width, height);
             dx(output.As(&output1));
             attach();
             updated = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -255,11 +254,11 @@ public:
         if (FAILED(removed)) dx(removed);
         bool didGpuWork = false;
         if (!rendered || (useLatest && (desktopSequence != renderedDesktop || pointerSequence != renderedPointer))) {
-            rendered = transform.render(latestView.Get(),
-                (UINT)(display.DesktopCoordinates.right - display.DesktopCoordinates.left),
-                (UINT)(display.DesktopCoordinates.bottom - display.DesktopCoordinates.top),
-                info.Rotation);
-            if (conversion) rendered = conversion->convert(rendered);
+            const UINT logicalWidth = (UINT)(display.DesktopCoordinates.right - display.DesktopCoordinates.left);
+            const UINT logicalHeight = (UINT)(display.DesktopCoordinates.bottom - display.DesktopCoordinates.top);
+            rendered = outputNv12
+                ? transform.renderNv12(latestView.Get(), logicalWidth, logicalHeight, info.Rotation)
+                : transform.render(latestView.Get(), logicalWidth, logicalHeight, info.Rotation);
             if (renderedDesktop != desktopSequence) usedFrames++;
             renderedDesktop = desktopSequence;
             renderedPointer = pointerSequence;

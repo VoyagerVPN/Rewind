@@ -81,6 +81,7 @@ class WindowsCanvas {
     std::unique_ptr<GpuVideoConvert> conversion;
     ComPtr<ID3D11Texture2D> argbCache;
     std::atomic<bool>& stopping;
+    bool outputNv12 = false;
     UINT outputWidth, outputHeight;
     double frequency;
     int encodedFps = 60;
@@ -141,9 +142,8 @@ class WindowsCanvas {
 
 public:
     WindowsCanvas(ID3D11Device* d, ID3D11DeviceContext* c, IDXGIOutput* dxgiOutput, UINT width, UINT height, double hz, std::atomic<bool>& stopFlag, bool nv12, int fps)
-        : state(std::make_shared<State>()), output(dxgiOutput), stopping(stopFlag), outputWidth(width), outputHeight(height), frequency(hz), encodedFps(fps) {
+        : state(std::make_shared<State>()), output(dxgiOutput), stopping(stopFlag), outputNv12(nv12), outputWidth(width), outputHeight(height), frequency(hz), encodedFps(fps) {
         try {
-            if (nv12) conversion = std::make_unique<GpuVideoConvert>(d, c, width, height);
             if (!state->updated) throw std::runtime_error("WGC notification failed");
             state->device = d;
             state->context = c;
@@ -318,7 +318,8 @@ public:
         if (!rendered || (useLatest && state->sequence != renderedSequence)) {
             // WGC уже нормализует ориентацию монитора и рисует системный курсор.
             if (outputWidth == state->width && outputHeight == state->height) {
-                if (conversion) {
+                if (outputNv12) {
+                    if (!conversion) conversion = std::make_unique<GpuVideoConvert>(state->device.Get(), state->context.Get(), outputWidth, outputHeight);
                     rendered = conversion->convert(state->latest.Get());
                 } else {
                     // В ARGB-режиме держим собственный кэш: NVENC-слот нельзя читать обратно после отправки.
@@ -337,8 +338,9 @@ public:
                 }
             } else {
                 if (!transform) transform = std::make_unique<GpuTransform>(state->device.Get(), state->context.Get(), outputWidth, outputHeight);
-                rendered = transform->render(state->view.Get(), state->width, state->height, DXGI_MODE_ROTATION_IDENTITY);
-                if (conversion) rendered = conversion->convert(rendered);
+                rendered = outputNv12
+                    ? transform->renderNv12(state->view.Get(), state->width, state->height, DXGI_MODE_ROTATION_IDENTITY)
+                    : transform->render(state->view.Get(), state->width, state->height, DXGI_MODE_ROTATION_IDENTITY);
             }
             renderedSequence = state->sequence;
             transforms++;

@@ -10,6 +10,7 @@ const {
   resolveToolchain,
   ensureNvencHeader,
   compileShaders,
+  build,
 } = require('../build/build-native-capture.cjs');
 
 const nativeDir = path.join(root, 'src', 'NativeCapture');
@@ -69,6 +70,38 @@ async function runTests() {
     }
     console.log(`PASS ${test.name}`);
   }
+
+  await build();
+  const workerExe = path.join(workerCacheDir, 'Rewind.CaptureWorker.exe');
+  const nv12Check = cp.spawnSync(workerExe, ['--nv12-check'], {
+    cwd: workerCacheDir,
+    shell: false,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 60_000,
+    env: { ...process.env, TEMP: tmpDir, TMP: tmpDir },
+  });
+  if (nv12Check.error) throw new Error(`CaptureWorker --nv12-check failed to launch: ${nv12Check.error.message}`);
+  if (nv12Check.signal) throw new Error(`CaptureWorker --nv12-check terminated by signal ${nv12Check.signal}`);
+  if (nv12Check.status !== 0) {
+    const stderrText = nv12Check.stderr ? nv12Check.stderr.toString('utf8').trim() : '';
+    const stdoutText = nv12Check.stdout ? nv12Check.stdout.toString('utf8').trim() : '';
+    const details = [stderrText, stdoutText].filter(Boolean).join('\n');
+    throw new Error(`CaptureWorker --nv12-check failed with exit code ${nv12Check.status}${details ? `:\n${details}` : ''}`);
+  }
+  const stdoutText = nv12Check.stdout ? nv12Check.stdout.toString('utf8').trim() : '';
+  let report;
+  try {
+    report = JSON.parse(stdoutText);
+  } catch (error) {
+    throw new Error(`CaptureWorker --nv12-check returned invalid JSON: ${stdoutText || '(empty)'}`);
+  }
+  for (const key of ['nv12Color', 'afterGpuTransform', 'fusedTransformNv12', 'fusedDownscale', 'fusedRotation90', 'fusedCursor']) {
+    if (report[key] !== true) {
+      throw new Error(`CaptureWorker --nv12-check missing expected pass flag "${key}": ${stdoutText}`);
+    }
+  }
+  console.log('PASS CaptureWorker --nv12-check');
 }
 
 runTests().catch(error => {
