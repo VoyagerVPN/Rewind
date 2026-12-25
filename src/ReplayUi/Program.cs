@@ -35,6 +35,14 @@ internal static class Program
             catch { Environment.ExitCode = 1; }
             return;
         }
+        if (args is ["--media-worker", string mediaPipeName, string mediaParentPidText])
+        {
+            string? workerLanguage = Environment.GetEnvironmentVariable("REWIND_UI_LANGUAGE");
+            if (workerLanguage is "en" or "ru") Localization.SetLanguage(workerLanguage);
+            try { MediaWorker.RunAsync(mediaPipeName, int.Parse(mediaParentPidText, CultureInfo.InvariantCulture)).GetAwaiter().GetResult(); }
+            catch { Environment.ExitCode = 1; }
+            return;
+        }
         if (args is ["--audio-anchor"])
         {
             Console.In.ReadLine();

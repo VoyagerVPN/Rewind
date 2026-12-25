@@ -30,5 +30,7 @@
     <Content Include="../../.cache/capture-worker/Rewind.CaptureWorker.exe" Link="capture/Rewind.CaptureWorker.exe" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../.cache/capture-worker/Rewind.CaptureWorker.exe')" />
     <Content Include="../../.cache/playback-lab/mpv/libmpv-2.dll" Link="mpv/libmpv-2.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../.cache/playback-lab/mpv/libmpv-2.dll')" />
     <Content Include="../../.cache/playback-lab/mpv/LICENSE.LGPL" Link="mpv/LICENSE.LGPL" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../.cache/playback-lab/mpv/LICENSE.LGPL')" />
+    <Content Include="../../.cache/media-core/*.dll" Link="media/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../.cache/media-core/Rewind.MediaCore.dll')" />
+    <Content Include="../../.cache/media-core/LICENSE.LGPL-3.0.txt" Link="media/LICENSE.LGPL-3.0.txt" CopyToOutputDirectory="PreserveNewest" Condition="Exists('../../.cache/media-core/LICENSE.LGPL-3.0.txt')" />
   </ItemGroup>
 </Project>
