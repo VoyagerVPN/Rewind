@@ -49,7 +49,7 @@ public partial class OverlayWindow
     }
     public void ShowSettingsSection(string section)
     {
-        if (section is not ("screens" or "audio" or "replay" or "storage" or "hotkeys")) throw new ArgumentException(Localization.Text("Message.UnknownSettingsSection"));
+        if (!AppLaunchOptions.IsValidSettingsSection(section)) throw new ArgumentException(Localization.Text("Message.UnknownSettingsSection"));
         _libraryVisible = false; LibraryView.Visibility = Visibility.Collapsed; _scanCancellation?.Cancel();
         HomeView.Visibility = Visibility.Collapsed; SettingsView.Visibility = Visibility.Visible;
         SettingsLabel.Text = Localization.Text("Message.Back"); SettingsGlyph.Symbol = Wpf.Ui.Controls.SymbolRegular.ArrowLeft24;

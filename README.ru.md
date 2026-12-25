@@ -20,7 +20,7 @@
 
 ## Возможности
 
-- Отдельное разрешение и частота кадров для каждого экрана.
+- Отдельное разрешение, частота кадров и аппаратный видеокодек (`Auto`, `HEVC`, `H.264` или `AV1` на поддерживаемых GPU) для каждого экрана.
 - Удерживайте Alt и нажмите **F9 / F11**, чтобы изменить длительность, или **C**, чтобы отменить сохранение.
 - Отдельные дорожки для системного звука, микрофона и Discord.
 - Встроенная библиотека и плеер. Укажите существующий архив ShadowPlay в настройках хранения, чтобы сохранить его структуру и имена `.DVR.mp4`.
@@ -62,13 +62,12 @@ ShadowPlay сравнивается в составе NVIDIA App. У Action! е�
 
 - **Windows 11 x64** и видеокарта **NVIDIA с NVENC**.
 - Свободное место на диске для буфера и клипов. Объём зависит от длительности записи и настроек каждого экрана.
-- Для Rewind нужны FFmpeg и FFprobe версии 9.1 или новее. Если подходящей пары нет, сетап установит Gyan.FFmpeg 9.1 через WinGet. Для этого нужен интернет.
-- Сетап включает .NET 10 Desktop Runtime.
+- Сетап работает полностью автономно и включает .NET 10 Desktop Runtime, встроенные библиотеки FFmpeg 9.1 (LGPL-3.0) и libmpv. Внешние FFmpeg/FFprobe и WinGet больше не требуются.
 - Если захват зависает в эксклюзивном полноэкранном режиме, переключите игру в оконный режим.
 
 ## Сборка из исходников
 
-Понадобятся Node.js 24, .NET 10 SDK, Visual Studio Build Tools с MSVC x64, Windows SDK с заголовками C++/WinRT и [NSIS 3.13](https://nsis.sourceforge.io/Download). Заголовок NVENC загружается при первой сборке.
+Понадобятся Node.js 24, .NET 10 SDK, Visual Studio Build Tools с MSVC x64, Windows SDK с заголовками C++/WinRT и [NSIS 3.13](https://nsis.sourceforge.io/Download). Заголовок NVENC и закреплённый LGPL-3.0 SDK FFmpeg 9.1 загружаются автоматически при первой сборке.
 
 1. Подготовьте x64-сборку [libmpv под LGPL](https://mpv.io/installation/) и поместите `libmpv-2.dll` и `LICENSE.LGPL` в `.cache/playback-lab/mpv/`. Сведения о проверенной версии есть в [уведомлениях о зависимостях](THIRD_PARTY_NOTICES.md).
 2. Соберите сетап из корня проекта.
@@ -77,7 +76,7 @@ ShadowPlay сравнивается в составе NVIDIA App. У Action! е�
    node build/build-nsis.cjs "C:\путь\к\NSIS\makensis.exe"
    ```
 
-3. Запустите `Rewind-Setup.exe` из `.cache/nsis/<идентификатор-сборки>/`. При обновлении сначала удалите предыдущую версию через «Установленные приложения» Windows. Настройки и клипы сохранятся.
+3. Запустите `Rewind-Setup.exe` из `.cache/nsis/<идентификатор-сборки>/`. Повторный запуск установщика обновляет существующую копию на месте с сохранением настроек и клипов.
 
 <details>
 <summary>Проверки для разработки</summary>
@@ -85,8 +84,22 @@ ShadowPlay сравнивается в составе NVIDIA App. У Action! е�
 ```powershell
 dotnet test tests/ReplayUiChecks/ReplayUiChecks.csproj --artifacts-path .cache/tests
 dotnet run --project tests/LocalizationUiChecks/LocalizationUiChecks.csproj --artifacts-path .cache/l10n-ui-tests
+node tests/check-media-core.cjs
 node tests/check-native-capture.cjs
 node tests/check-nsis.cjs "C:\путь\к\NSIS\makensis.exe"
+```
+
+</details>
+
+<details>
+<summary>Формат заметок к релизу</summary>
+
+Порядок категорий: `🎥 Recording` → `🎞️ Player & Library` → `🖥️ UI` → `📦 Setup` (пустые разделы опускаются). Метки изменений: `✦ **New**`, `↻ **Changed**`, `✓ **Fixed**`.
+
+```markdown
+## 🎥 Recording
+
+✦ **New** — Added hardware HEVC and AV1 codec selection in Settings.
 ```
 
 </details>

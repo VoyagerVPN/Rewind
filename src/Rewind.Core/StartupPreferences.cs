@@ -45,13 +45,20 @@ public sealed record AppLaunchOptions(string Manifest, string DataDirectory, boo
     public static string InstanceId(string directory) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(directory).ToUpperInvariant())))[..16];
 
+    public static bool IsValidSettingsSection(string section) =>
+        section is "screens" or "audio" or "replay" or "storage" or "hotkeys";
+
     public static AppLaunchOptions Parse(IReadOnlyList<string> arguments, string applicationDirectory)
     {
         string[] positional = arguments.Where(argument => argument != "--background").ToArray();
         if (positional.Length != 0)
         {
-            if (positional.Length is not (2 or 3)) throw new ArgumentException(Localization.Text("Message.InvalidRewindLaunchArguments"));
-            return new(Path.GetFullPath(positional[0]), Path.GetFullPath(positional[1]), arguments.Contains("--background"), positional.ElementAtOrDefault(2));
+            if (positional.Length is not (2 or 3) || positional.Any(argument => argument.StartsWith('-')))
+                throw new ArgumentException(Localization.Text("Message.InvalidRewindLaunchArguments"));
+            string? section = positional.ElementAtOrDefault(2);
+            if (section is not null && !IsValidSettingsSection(section))
+                throw new ArgumentException(Localization.Text("Message.UnknownSettingsSection"));
+            return new(Path.GetFullPath(positional[0]), Path.GetFullPath(positional[1]), arguments.Contains("--background"), section);
         }
 
         string data = Path.Combine(applicationDirectory, "Data");

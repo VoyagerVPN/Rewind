@@ -65,5 +65,16 @@ public sealed class StartupAndFfmpegTests
         Assert.Equal(dataDirectory, installedLaunch.DataDirectory);
         Assert.Equal(replayDirectory, installedLaunch.ReplayDirectory);
         Assert.Equal(Path.Combine(dataDirectory, "live-clips.json"), installedLaunch.Manifest);
+
+        string manifestPath = temp.Combine("clips.json");
+        AppLaunchOptions sectionedLaunch = AppLaunchOptions.Parse([manifestPath, dataDirectory, "screens", "--background"], temp.Path);
+        Assert.Equal(manifestPath, sectionedLaunch.Manifest);
+        Assert.Equal(dataDirectory, sectionedLaunch.DataDirectory);
+        Assert.True(sectionedLaunch.Background);
+        Assert.Equal("screens", sectionedLaunch.Section);
+
+        Assert.Throws<ArgumentException>(() => AppLaunchOptions.Parse(["--resolve-install-ffmpeg", temp.Combine("a"), temp.Combine("b")], temp.Path));
+        Assert.Throws<ArgumentException>(() => AppLaunchOptions.Parse(["--unknown-flag", dataDirectory], temp.Path));
+        Assert.Throws<ArgumentException>(() => AppLaunchOptions.Parse([manifestPath, dataDirectory, "unknown-section"], temp.Path));
     }
 }

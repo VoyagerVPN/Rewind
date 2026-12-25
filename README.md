@@ -20,7 +20,7 @@ You can change the interface language in Settings.
 
 ## Features
 
-- Set the resolution and frame rate independently for each display.
+- Set the resolution, frame rate, and hardware video codec (`Auto`, `HEVC`, `H.264`, or `AV1` on supported GPUs) for each display.
 - Hold Alt and press **F9 / F11** to adjust the replay length or **C** to cancel.
 - Record system audio, microphone and Discord on separate tracks.
 - Play and organize clips in the built-in library. Select your existing ShadowPlay archive in storage settings to keep its layout and `.DVR.mp4` filenames.
@@ -61,13 +61,12 @@ ShadowPlay is evaluated as part of the NVIDIA App. Action! offers a [30-day tria
 ## Requirements
 
 - Windows 11 x64, an NVIDIA GPU with NVENC, and enough disk space for the buffer and clips.
-- Rewind requires FFmpeg and FFprobe 9.1 or later. Setup installs Gyan.FFmpeg 9.1 through WinGet if it cannot find a supported pair. This requires an internet connection.
-- Setup includes the .NET 10 Desktop Runtime.
+- Setup is fully offline and includes the .NET 10 Desktop Runtime, bundled LGPL-3.0 FFmpeg 9.1 libraries, and libmpv. No external FFmpeg or WinGet installation is required.
 - If capture stalls in exclusive fullscreen, try windowed mode.
 
 ## Build from source
 
-Install Node.js 24, .NET 10 SDK, Visual Studio Build Tools with MSVC x64, a Windows SDK with C++/WinRT headers, and [NSIS 3.13](https://nsis.sourceforge.io/Download). The first build downloads the NVENC header.
+Install Node.js 24, .NET 10 SDK, Visual Studio Build Tools with MSVC x64, a Windows SDK with C++/WinRT headers, and [NSIS 3.13](https://nsis.sourceforge.io/Download). The first build downloads the NVENC header and the pinned LGPL-3.0 FFmpeg 9.1 shared SDK.
 
 1. Put an x64 [libmpv](https://mpv.io/installation/) build under the LGPL in `.cache/playback-lab/mpv/`, with `libmpv-2.dll` and `LICENSE.LGPL`. See [third-party notices](THIRD_PARTY_NOTICES.md) for the tested version.
 2. From the repository root, run:
@@ -75,7 +74,7 @@ Install Node.js 24, .NET 10 SDK, Visual Studio Build Tools with MSVC x64, a Wind
    ```powershell
    node build/build-nsis.cjs "C:/path/to/NSIS/makensis.exe"
    ```
-3. Run `Rewind-Setup.exe` from `.cache/nsis/<build-id>/`. To upgrade, first uninstall the previous version through Windows Installed apps. Keep the data and replay folders to preserve your settings and clips.
+3. Run `Rewind-Setup.exe` from `.cache/nsis/<build-id>/`. Re-running Setup over an existing installation updates in place while preserving your data and replay folders.
 
 <details>
 <summary>Development checks</summary>
@@ -83,8 +82,22 @@ Install Node.js 24, .NET 10 SDK, Visual Studio Build Tools with MSVC x64, a Wind
 ```powershell
 dotnet test tests/ReplayUiChecks/ReplayUiChecks.csproj --artifacts-path .cache/tests
 dotnet run --project tests/LocalizationUiChecks/LocalizationUiChecks.csproj --artifacts-path .cache/l10n-ui-tests
+node tests/check-media-core.cjs
 node tests/check-native-capture.cjs
 node tests/check-nsis.cjs "C:/path/to/NSIS/makensis.exe"
+```
+
+</details>
+
+<details>
+<summary>Release notes format</summary>
+
+Category order: `🎥 Recording` → `🎞️ Player & Library` → `🖥️ UI` → `📦 Setup` (omit empty sections). Change tags: `✦ **New**`, `↻ **Changed**`, `✓ **Fixed**`.
+
+```markdown
+## 🎥 Recording
+
+✦ **New** — Added hardware HEVC and AV1 codec selection in Settings.
 ```
 
 </details>
