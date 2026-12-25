@@ -3,7 +3,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -12,7 +11,7 @@ namespace Rewind.Preview;
 
 internal sealed record VideoCodecCapability(string Codec, bool Supported, int MinWidth, int MinHeight, int MaxWidth, int MaxHeight);
 
-// Через pipe проходят только сжатые пакеты с исходными временными метками.
+// Сжатые видеопакеты RWP1 передаются напрямую в callback без промежуточного канала.
 internal sealed class NativeCaptureBridge : IAsyncDisposable
 {
     private const long MaxLogBytes = 2 * 1024 * 1024;
@@ -74,8 +73,7 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
             return cached;
         return Task.Run(() => GetOrQueryCodecsAsync(adapterIndex, onError)).GetAwaiter().GetResult();
     }
-    private readonly NamedPipeServerStream? _pipe;
-    private readonly Action<ReadOnlySpan<byte>, long, bool, MediaVideoCodec>? _onPacket;
+    private readonly Action<ReadOnlySpan<byte>, long, bool, MediaVideoCodec> _onPacket;
     private readonly CancellationTokenSource _cancel = new();
     private readonly SemaphoreSlim _logGate = new(1, 1);
     private readonly Task _task;
@@ -91,27 +89,12 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
     private int _disposed;
     private double _firstFrameSeconds = double.NaN;
     private long _duplicatedFrames;
-    public string Path { get; }
     public string? Error => Volatile.Read(ref _error);
     public bool Recovering => _recovering;
     public CaptureMonitor Monitor => Volatile.Read(ref _monitor);
     public string? LogWarning => Volatile.Read(ref _logWarning);
     public double FirstFrameSeconds => Volatile.Read(ref _firstFrameSeconds);
     public long DuplicatedFrames => Interlocked.Read(ref _duplicatedFrames);
-
-    public NativeCaptureBridge(CaptureMonitor monitor, MonitorRecordingProfile profile, long epoch, string log,
-        Action<string>? diagnosticWarning = null, Func<IReadOnlyList<CaptureMonitor>>? readMonitors = null, string videoCodec = "h264")
-    {
-        if (videoCodec is not ("h264" or "hevc" or "av1"))
-            throw new ArgumentException(Localization.Text("Message.InvalidVideoCodec"), nameof(videoCodec));
-        _diagnosticWarning = diagnosticWarning;
-        _monitor = monitor;
-        readMonitors ??= MonitorCatalog.Read;
-        string name = "rewind-video-capture-" + Guid.NewGuid().ToString("N");
-        Path = @"\\.\pipe\" + name;
-        _pipe = new NamedPipeServerStream(name, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 1024 * 1024);
-        _task = Task.Run(() => RunWorkerLoopAsync(monitor, profile, epoch, log, readMonitors, videoCodec));
-    }
 
     public NativeCaptureBridge(CaptureMonitor monitor, MonitorRecordingProfile profile, long epoch, string log,
         Action<ReadOnlySpan<byte>, long, bool, MediaVideoCodec> onPacket,
@@ -123,7 +106,6 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
         _onPacket = onPacket;
         _diagnosticWarning = diagnosticWarning;
         _monitor = monitor;
-        Path = string.Empty;
         readMonitors ??= MonitorCatalog.Read;
         _task = Task.Run(() => RunWorkerLoopAsync(monitor, profile, epoch, log, readMonitors, videoCodec));
     }
@@ -133,8 +115,6 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
     {
         try
         {
-            if (_pipe is not null)
-                await _pipe.WaitForConnectionAsync(_cancel.Token);
             (int width, int height) = profile.OutputSize(monitor.Width, monitor.Height, videoCodec);
             CaptureMonitor current = monitor;
             Stopwatch? outage = null;
@@ -180,30 +160,20 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
                 try
                 {
                     Stream video = process.StandardOutput.BaseStream;
-                    if (_onPacket is not null)
+                    var reader = new VideoPacketReader();
+                    bool streamActive = true;
+                    if (outage is not null)
                     {
-                        var reader = new VideoPacketReader();
-                        bool streamActive = true;
-                        if (outage is not null)
-                        {
-                            var keyframe = await ResumePacketStreamAsync(process, reader, video, current, RecoveryLimit - outage.Elapsed, log);
-                            if (keyframe is { } firstPacket)
-                                _onPacket(firstPacket.Payload.Span, firstPacket.Pts100ns, firstPacket.IsKeyframe, firstPacket.Codec);
-                            else
-                                streamActive = false;
-                        }
-                        if (streamActive)
-                            await PumpPacketStreamAsync(process, reader, video, _onPacket, log);
+                        var keyframe = await ResumePacketStreamAsync(process, reader, video, current, RecoveryLimit - outage.Elapsed, log);
+                        if (keyframe is { } firstPacket)
+                            _onPacket(firstPacket.Payload.Span, firstPacket.Pts100ns, firstPacket.IsKeyframe, firstPacket.Codec);
                         else
-                            CaptureProcesses.TryKill(process);
+                            streamActive = false;
                     }
+                    if (streamActive)
+                        await PumpPacketStreamAsync(process, reader, video, _onPacket, log);
                     else
-                    {
-                        if (outage is null || await ResumePipeAsync(process, video, current, RecoveryLimit - outage.Elapsed))
-                            await video.CopyToAsync(_pipe!, 256 * 1024, _cancel.Token);
-                        else
-                            CaptureProcesses.TryKill(process);
-                    }
+                        CaptureProcesses.TryKill(process);
                     await process.WaitForExitAsync(_cancel.Token);
                     await errors;
                 }
@@ -232,7 +202,6 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
         finally
         {
             await CloseLogWriterAsync();
-            _pipe?.Dispose();
         }
     }
 
@@ -241,32 +210,6 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
         if (process is null) return;
         try { process.StandardInput.Close(); }
         catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { }
-    }
-
-    private async Task<bool> ResumePipeAsync(Process process, Stream video, CaptureMonitor monitor, TimeSpan remaining)
-    {
-        if (remaining <= TimeSpan.Zero) return false;
-        byte[] first = new byte[188 * 32];
-        Task<int> read = video.ReadAsync(first, _cancel.Token).AsTask();
-        int bytes;
-        try { bytes = await read.WaitAsync(TimeSpan.FromSeconds(Math.Min(8, remaining.TotalSeconds)), _cancel.Token); }
-        catch (TimeoutException)
-        {
-            // Чтение stdout может ждать драйвер. Завершение worker разблокирует его даже без отмены I/O.
-            CaptureProcesses.TryKill(process);
-            try { await read; }
-            catch (Exception error) when (error is IOException or ObjectDisposedException || (error is OperationCanceledException && _cancel.IsCancellationRequested)) { }
-            return false;
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-        if (bytes == 0) return false;
-        await _pipe!.WriteAsync(first.AsMemory(0, bytes), _cancel.Token);
-        Volatile.Write(ref _monitor, monitor);
-        _recovering = false;
-        return true;
     }
 
     private Task<bool> PumpPacketStreamAsync(
@@ -402,12 +345,12 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
             TryCloseInput(_process);
             cancelUnstarted = _process is null && !_task.IsCompleted;
         }
-        // До запуска worker нет кадров для сброса: сразу отменяем ожидание pipe.
+        // До запуска worker нет кадров для сброса: сразу отменяем ожидание.
         if (cancelUnstarted) _cancel.Cancel();
         try { await _task.WaitAsync(TimeSpan.FromSeconds(4)); }
         catch (TimeoutException)
         {
-            _cancel.Cancel(); _pipe?.Dispose();
+            _cancel.Cancel();
             Process? running;
             lock (_gate) running = _process;
             CaptureProcesses.TryKill(running);

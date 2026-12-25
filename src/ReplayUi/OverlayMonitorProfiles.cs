@@ -77,11 +77,9 @@ public partial class OverlayWindow
             }
             if (target is not null) VideoCodecPicker.SelectedItem = target;
 
-            if (_draftVideoCodec == "av1")
+            if (_draftVideoCodec == "av1" && !IsCodecSupported("av1"))
             {
-                VideoCodecNote.Text = IsCodecSupported("av1")
-                    ? Localization.Text("Message.VideoCodecAv1LegacyTransport")
-                    : Localization.Format("Format.VideoCodecUnsupported", "AV1");
+                VideoCodecNote.Text = Localization.Format("Format.VideoCodecUnsupported", "AV1");
                 VideoCodecNote.Visibility = Visibility.Visible;
             }
             else if (_draftVideoCodec == "hevc" && !IsCodecSupported("hevc"))

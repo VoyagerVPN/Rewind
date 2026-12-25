@@ -204,4 +204,59 @@ public sealed class ReplayIntervalsNamingAndBufferTests
         Assert.Equal(3800, trackedBuffer.TotalBytes);
         Assert.False(File.Exists(s1));
     }
+
+    [Fact]
+    public void ReplayExportUsesMp4ExtensionAndAlignsReservedMoovToOneMiB()
+    {
+        Assert.Equal("mp4", ReplayExport.Extension);
+
+        const long oneMiB = 1024L * 1024;
+        long minReserve = ReplayExport.ReserveMoovBytes(1, 30, 0);
+        long maxReserve = ReplayExport.ReserveMoovBytes(900, 120, 3);
+
+        Assert.True(minReserve >= oneMiB);
+        Assert.Equal(0, minReserve % oneMiB);
+        Assert.Equal(0, maxReserve % oneMiB);
+        Assert.True(maxReserve > minReserve);
+    }
+
+    [Fact]
+    public void DiskBufferContinuousTimelineBridgesVfrGapsAndPreservesHeldMp4Segments()
+    {
+        using var temp = new TempDirectory("rewind-continuous-mp4");
+        temp.EnsureCreated();
+
+        void WritePart(string name, int bytes) => File.WriteAllBytes(temp.Combine(name), new byte[bytes]);
+
+        WritePart("part00000000.mp4", 1000);
+        WritePart("part00000001.mp4", 1500);
+        WritePart("part00000002.mp4", 2000);
+
+        // Without continuousTimeline a 50 ms boundary gap breaks Reserve across segments.
+        var gappedBuffer = new DiskReplayBuffer(temp.Path, TimeSpan.FromSeconds(10), continuousTimeline: false);
+        gappedBuffer.RegisterClosedSegment(new MediaSegment(temp.Combine("part00000000.mp4"), TimeSpan.FromSeconds(0.05), TimeSpan.FromSeconds(2.0)));
+        gappedBuffer.RegisterClosedSegment(new MediaSegment(temp.Combine("part00000001.mp4"), TimeSpan.FromSeconds(2.05), TimeSpan.FromSeconds(4.05)));
+        Assert.Throws<InvalidOperationException>(() => gappedBuffer.Reserve(TimeSpan.FromSeconds(3.5), TimeSpan.FromSeconds(3.0)));
+
+        var buffer = new DiskReplayBuffer(temp.Path, TimeSpan.FromSeconds(4), continuousTimeline: true);
+        buffer.RegisterClosedSegment(new MediaSegment(temp.Combine("part00000000.mp4"), TimeSpan.FromSeconds(0.05), TimeSpan.FromSeconds(2.0)));
+        buffer.RegisterClosedSegment(new MediaSegment(temp.Combine("part00000001.mp4"), TimeSpan.FromSeconds(2.05), TimeSpan.FromSeconds(4.05)));
+        Assert.Equal(2500, buffer.TotalBytes);
+
+        using (buffer.HoldRange(TimeSpan.FromSeconds(0.05), TimeSpan.FromSeconds(4.05)))
+        {
+            buffer.RegisterClosedSegment(new MediaSegment(temp.Combine("part00000002.mp4"), TimeSpan.FromSeconds(4.10), TimeSpan.FromSeconds(6.10)));
+            WritePart("part00000003.mp4", 2500);
+            buffer.RegisterClosedSegment(new MediaSegment(temp.Combine("part00000003.mp4"), TimeSpan.FromSeconds(6.10), TimeSpan.FromSeconds(8.10)));
+            Assert.True(File.Exists(temp.Combine("part00000000.mp4")));
+
+            using ReplayLease lease = buffer.Reserve(TimeSpan.FromSeconds(4.05), TimeSpan.FromSeconds(4.0));
+            Assert.Equal(["part00000000.mp4", "part00000001.mp4"], lease.Segments.Select(segment => Path.GetFileName(segment.Path)));
+            Assert.Equal(TimeSpan.FromSeconds(2.05), lease.Segments[0].End);
+        }
+
+        Assert.False(File.Exists(temp.Combine("part00000000.mp4")));
+        Assert.False(File.Exists(temp.Combine("part00000001.mp4")));
+        Assert.Equal(4500, buffer.TotalBytes);
+    }
 }

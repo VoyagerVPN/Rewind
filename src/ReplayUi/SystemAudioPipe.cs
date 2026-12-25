@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.IO;
-using System.IO.Pipes;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using NAudio.Wave;
@@ -28,19 +27,17 @@ internal sealed class SystemAudioPipe : IAsyncDisposable
     private readonly Source[] _sources = [new("system"), new("discord"), new("microphone")];
     private readonly CaptureSettings _settings;
     private readonly uint? _applicationOverride;
-    private readonly long? _sharedEpoch;
-    private readonly NamedPipeServerStream? _pipe;
+    private readonly long _epochQpc100ns;
+    private readonly Action<ReadOnlySpan<float>, int, long>? _onAudioPcm;
     private readonly bool _meterOnly;
     private readonly CancellationTokenSource _cancel = new();
-    private readonly TaskCompletionSource _connected = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Task _writer, _routing;
     private int _disposed;
     private string? _error;
     private Process? _silentAnchor;
     private readonly object _metricsGate = new();
-    private long _epochQpc100ns, _writeStarted, _writtenFrames, _writes, _pipeWaitEvents, _wakeDelayEvents;
+    private long _writeStarted, _writtenFrames, _writes, _pipeWaitEvents, _wakeDelayEvents;
     private double _maxPipeWait, _maxWakeDelay;
-    public string Path { get; }
     public string? Error => Volatile.Read(ref _error);
     public string[] Sources { get; }
     public AudioSourceStatus[] Status => _sources.Where(source => Sources.Contains(source.Name)).Select(source =>
@@ -71,19 +68,26 @@ internal sealed class SystemAudioPipe : IAsyncDisposable
 
     private static TimeSpan ClockNow() => TimeSpan.FromSeconds(Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency);
 
-    public SystemAudioPipe(CaptureSettings settings, uint? applicationOverride = null, bool meterOnly = false, long? epochQpc100ns = null)
+    public SystemAudioPipe(CaptureSettings settings, Action<ReadOnlySpan<float>, int, long> onAudioPcm, uint? applicationOverride = null, long? epochQpc100ns = null)
+        : this(settings, onAudioPcm ?? throw new ArgumentNullException(nameof(onAudioPcm)), applicationOverride, meterOnly: false, epochQpc100ns)
+    {
+    }
+
+    public SystemAudioPipe(CaptureSettings settings, uint? applicationOverride = null, bool meterOnly = true, long? epochQpc100ns = null)
+        : this(settings, onAudioPcm: null, applicationOverride, meterOnly ? true : throw new ArgumentException("A PCM callback is required when meterOnly is false.", nameof(meterOnly)), epochQpc100ns)
+    {
+    }
+
+    private SystemAudioPipe(CaptureSettings settings, Action<ReadOnlySpan<float>, int, long>? onAudioPcm, uint? applicationOverride, bool meterOnly, long? epochQpc100ns)
     {
         _settings = settings;
+        _onAudioPcm = onAudioPcm;
         _applicationOverride = applicationOverride;
-        _sharedEpoch = epochQpc100ns;
+        _epochQpc100ns = epochQpc100ns ?? (long)(Stopwatch.GetTimestamp() * (10_000_000.0 / Stopwatch.Frequency));
         _meterOnly = meterOnly;
         Sources = new[] { settings.CaptureSystemAudio ? "system" : null,
             settings.SeparateDiscord ? "discord" : null,
             settings.CaptureMicrophone ? "microphone" : null }.OfType<string>().ToArray();
-        string name = "rewind-audio-" + Guid.NewGuid().ToString("N");
-        Path = @"\\.\pipe\" + name;
-        if (!meterOnly) _pipe = new NamedPipeServerStream(name, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 262144);
-        else _connected.TrySetResult();
         _routing = Task.Run(RouteAsync);
         _writer = meterOnly ? Task.CompletedTask : Task.Run(WriteAsync);
     }
@@ -196,8 +200,6 @@ internal sealed class SystemAudioPipe : IAsyncDisposable
 
     private async Task RouteAsync()
     {
-        try { await _connected.Task.WaitAsync(_cancel.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) { return; }
         if ((_settings.CaptureSystemAudio || _settings.SeparateDiscord) && !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 20348))
         {
             Interlocked.CompareExchange(ref _error, Localization.Text("Message.SeparatingAudioRequiresWindowsBuild20348OrLater"), null);
@@ -477,14 +479,11 @@ internal sealed class SystemAudioPipe : IAsyncDisposable
     {
         try
         {
-            await _pipe!.WaitForConnectionAsync(_cancel.Token);
-            long connected = (long)(Stopwatch.GetTimestamp() * (10_000_000.0 / Stopwatch.Frequency));
-            _epochQpc100ns = _sharedEpoch ?? connected;
-            double initialMilliseconds = (connected - _epochQpc100ns) / 10000.0;
+            long startedQpc = (long)(Stopwatch.GetTimestamp() * (10_000_000.0 / Stopwatch.Frequency));
+            double initialMilliseconds = (startedQpc - _epochQpc100ns) / 10000.0;
             var clock = Stopwatch.StartNew();
-            _connected.TrySetResult();
             byte[][] blocks = [new byte[480 * 2 * 4], new byte[480 * 2 * 4], new byte[480 * 2 * 4]];
-            byte[] packet = new byte[480 * 6 * 4];
+            float[] packet = new float[480 * 6];
             long frames = 0;
             // Один PCM-поток даёт трём дорожкам общую шкалу времени и ограниченный буфер.
             while (!_cancel.IsCancellationRequested)
@@ -529,7 +528,7 @@ internal sealed class SystemAudioPipe : IAsyncDisposable
                     ReadOnlySpan<long> system = MemoryMarshal.Cast<byte, long>(blocks[0]);
                     ReadOnlySpan<long> discord = MemoryMarshal.Cast<byte, long>(blocks[1]);
                     ReadOnlySpan<long> microphone = MemoryMarshal.Cast<byte, long>(blocks[2]);
-                    Span<long> output = MemoryMarshal.Cast<byte, long>(packet.AsSpan());
+                    Span<long> output = MemoryMarshal.Cast<float, long>(packet.AsSpan());
                     for (int frame = 0; frame < 480; frame++)
                     {
                         output[frame * 3] = system[frame];
@@ -539,7 +538,7 @@ internal sealed class SystemAudioPipe : IAsyncDisposable
                 }
                 long started = Stopwatch.GetTimestamp();
                 lock (_metricsGate) _writeStarted = started;
-                await _pipe.WriteAsync(packet, _cancel.Token);
+                _onAudioPcm!(packet, 480, frames);
                 double elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                 lock (_metricsGate)
                 {
@@ -558,7 +557,7 @@ internal sealed class SystemAudioPipe : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _cancel.Cancel(); _pipe?.Dispose();
+        _cancel.Cancel();
         bool completed = false;
         try
         {
