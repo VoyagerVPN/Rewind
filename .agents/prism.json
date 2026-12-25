@@ -44,38 +44,7 @@
       "REWIND_MPV_CACHE": "D:/Pet/Rewind/.cache/playback-lab/mpv"
     }
   },
-  "packages": {
-    "media_core": {
-      "path": "src/MediaCore",
-      "depends_on": [],
-      "checks": {
-        "build": "node build/build-media-core.cjs",
-        "unit": "node tests/check-media-core.cjs"
-      }
-    },
-    "native_capture": {
-      "path": "src/NativeCapture",
-      "depends_on": [],
-      "checks": {
-        "build": "node build/build-native-capture.cjs",
-        "unit": "node tests/check-native-capture.cjs"
-      }
-    },
-    "rewind_core": {
-      "path": "src/Rewind.Core",
-      "depends_on": [],
-      "checks": {
-        "unit": "dotnet test tests/ReplayUiChecks/ReplayUiChecks.csproj -p:RestoreConfigFile=src/ReplayUi/NuGet.Config --disable-build-servers -m:1 --nologo -v:m --artifacts-path .cache/prism-tests"
-      }
-    },
-    "replay_ui": {
-      "path": "src/ReplayUi",
-      "depends_on": ["media_core", "native_capture", "rewind_core"],
-      "checks": {
-        "build": "dotnet build Rewind.slnx -p:RestoreConfigFile=src/ReplayUi/NuGet.Config --disable-build-servers -m:1 --nologo -v:q --artifacts-path .cache/prism-build"
-      }
-    }
-  },
+  "packages": {},
   "runtime_facts": [
     "Windows 11 x64, .NET 10 WPF (TreatWarningsAsErrors=true), MSVC C++20 (/W4 /WX /guard:cf), NVIDIA RTX 3080 10 GB (NVENC supports H.264 and HEVC up to 8192x8192; no hardware AV1 encode).",
     "LGPL-3.0 FFmpeg 9.1 shared SDK is pre-cached in D:/Pet/Rewind/.cache/ffmpeg-lgpl (avcodec-63, avformat-63, avutil-61, swresample-7, swscale-10; --disable-libfdk-aac, no GPL codecs).",
