@@ -6,22 +6,119 @@ namespace Rewind.Preview;
 
 public partial class OverlayWindow
 {
-    private static readonly int[] StandardOutputHeights = [1440, 1080, 720, 480, 360];
+    private static readonly int[] StandardOutputHeights = [2160, 1440, 1080, 720, 480, 360];
     private static readonly object[] FpsChoices = [30, 60, 120];
     private readonly Dictionary<string, MonitorRecordingProfile> _monitorProfiles = [];
     private readonly Dictionary<string, MonitorProfileRow> _monitorRows = [];
+    private string _lastMonitorRowCodec = "";
     private sealed record MonitorProfileRow(CheckBox Toggle, ListBox Resolution, ListBox Fps, TextBlock H264LimitNote);
     private sealed record ResolutionChoice(int Height, string Label) { public override string ToString() => Label; }
     private static string ProfileKey(MonitorRecordingProfile profile) => profile.Identity ?? profile.DeviceName;
     private MonitorRecordingProfile ProfileFor(CaptureMonitor monitor) => _monitorProfiles[monitor.Identity];
 
-    private static (int Width, int Height, bool ClampedForH264) EffectiveOutputSize(CaptureMonitor monitor, int outputHeight)
+    private bool IsCodecSupported(string codec) =>
+        _codecCapabilities.Any(entry => string.Equals(entry.Codec, codec, StringComparison.OrdinalIgnoreCase) && entry.Supported);
+
+    private string EffectiveVideoCodec() =>
+        CaptureSettings.ResolveVideoCodec(_draftVideoCodec, IsCodecSupported("hevc"));
+
+    private static string CodecDisplayName(string codec) => codec switch
+    {
+        "hevc" => "HEVC",
+        "av1" => "AV1",
+        _ => "H.264",
+    };
+
+    private async Task RefreshCodecCapabilitiesAsync()
+    {
+        int adapterIndex = (_monitors.FirstOrDefault(monitor => monitor.Primary) ?? (_monitors.Count > 0 ? _monitors[0] : null))?.AdapterIndex ?? 0;
+        if (_codecQueryInFlight || (_codecCapabilitiesAdapter == adapterIndex && !ReferenceEquals(_codecCapabilities, NativeCaptureBridge.FallbackCodecs)))
+            return;
+        _codecQueryInFlight = true;
+        try
+        {
+            IReadOnlyList<VideoCodecCapability> probed = await NativeCaptureBridge.GetOrQueryCodecsAsync(adapterIndex,
+                error => _telemetry.Event("codec-query-error", new { adapterIndex, error.Message }));
+            if (_closing) return;
+            _codecCapabilities = probed;
+            _codecCapabilitiesAdapter = adapterIndex;
+            SyncVideoCodecPicker();
+            if (_monitors.Count > 0) RenderMonitorLayout();
+        }
+        finally
+        {
+            _codecQueryInFlight = false;
+        }
+    }
+
+    private void SyncVideoCodecPicker()
+    {
+        _syncingVideoCodec = true;
+        try
+        {
+            ComboBoxItem? target = null;
+            foreach (ComboBoxItem item in VideoCodecPicker.Items.OfType<ComboBoxItem>())
+            {
+                string tag = item.Tag as string ?? "auto";
+                if (tag == "auto")
+                {
+                    item.Content = Localization.Text("Ui.VideoCodecAuto");
+                    item.IsEnabled = true;
+                }
+                else
+                {
+                    string display = CodecDisplayName(tag);
+                    bool supported = tag == "h264" || IsCodecSupported(tag);
+                    item.Content = supported ? display : Localization.Format("Format.VideoCodecUnavailable", display);
+                    item.IsEnabled = supported || string.Equals(tag, _draftVideoCodec, StringComparison.OrdinalIgnoreCase);
+                }
+                if (string.Equals(tag, _draftVideoCodec, StringComparison.OrdinalIgnoreCase))
+                    target = item;
+            }
+            if (target is not null) VideoCodecPicker.SelectedItem = target;
+
+            if (_draftVideoCodec == "av1")
+            {
+                VideoCodecNote.Text = IsCodecSupported("av1")
+                    ? Localization.Text("Message.VideoCodecAv1LegacyTransport")
+                    : Localization.Format("Format.VideoCodecUnsupported", "AV1");
+                VideoCodecNote.Visibility = Visibility.Visible;
+            }
+            else if (_draftVideoCodec == "hevc" && !IsCodecSupported("hevc"))
+            {
+                VideoCodecNote.Text = Localization.Format("Format.VideoCodecUnsupported", "HEVC");
+                VideoCodecNote.Visibility = Visibility.Visible;
+            }
+            else if (_draftVideoCodec == "auto")
+            {
+                VideoCodecNote.Text = Localization.Format("Format.VideoCodecEffective", CodecDisplayName(EffectiveVideoCodec()));
+                VideoCodecNote.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                VideoCodecNote.Text = "";
+                VideoCodecNote.Visibility = Visibility.Collapsed;
+            }
+        }
+        finally { _syncingVideoCodec = false; }
+    }
+
+    private void OnVideoCodecChanged(object sender, SelectionChangedEventArgs args)
+    {
+        if (_syncingVideoCodec || !_captureUiReady || VideoCodecPicker.SelectedItem is not ComboBoxItem { Tag: string codec }) return;
+        _draftVideoCodec = codec;
+        SyncVideoCodecPicker();
+        RefreshSettingsPresentation();
+    }
+
+    private static (int Width, int Height, bool ClampedForCodec) EffectiveOutputSize(CaptureMonitor monitor, int outputHeight, string codec)
     {
         if (monitor.Width <= 0 || monitor.Height <= 0) return (2, 2, false);
-        int height = Math.Min(1440, outputHeight == 0 ? monitor.Height : Math.Min(outputHeight, monitor.Height));
+        int maxHeight = MonitorRecordingProfile.MaxHeightForCodec(codec);
+        int height = Math.Min(maxHeight, outputHeight == 0 ? monitor.Height : Math.Min(outputHeight, monitor.Height));
         int rawWidth = Math.Max(2, (int)Math.Round(monitor.Width * (double)height / monitor.Height / 2.0) * 2);
         int rawHeight = Math.Max(2, height / 2 * 2);
-        return MonitorRecordingProfile.ClampOutputSize(rawWidth, rawHeight);
+        return MonitorRecordingProfile.ClampOutputSize(rawWidth, rawHeight, codec);
     }
 
     private void RefreshMonitorProfiles()
@@ -39,13 +136,18 @@ public partial class OverlayWindow
     }
 
     private string MonitorStateKey() =>
-        (RecordingMonitorName() is null ? "idle" : "recording") + ":" + string.Join('|', _monitorProfiles.Values.OrderBy(profile => profile.DeviceName));
+        (RecordingMonitorName() is null ? "idle" : "recording") + ":" + EffectiveVideoCodec() + ":" + string.Join('|', _monitorProfiles.Values.OrderBy(profile => profile.DeviceName));
 
     private void UpdateMonitorRows()
     {
+        string effectiveCodec = EffectiveVideoCodec();
+        int maxDimension = MonitorRecordingProfile.MaxDimensionForCodec(effectiveCodec);
+        string codecLabel = CodecDisplayName(effectiveCodec);
+        SyncVideoCodecPicker();
         CaptureMonitor[] ordered = _monitors.OrderBy(monitor => MonitorNumber(monitor.DeviceName)).ToArray();
-        if (!MonitorSwitches.Children.OfType<FrameworkElement>().Select(row => (CaptureMonitor)row.Tag).SequenceEqual(ordered))
+        if (_lastMonitorRowCodec != effectiveCodec || !MonitorSwitches.Children.OfType<FrameworkElement>().Select(row => (CaptureMonitor)row.Tag).SequenceEqual(ordered))
         {
+            _lastMonitorRowCodec = effectiveCodec;
             MonitorSwitches.Children.Clear(); _monitorRows.Clear();
             foreach (CaptureMonitor monitor in ordered)
             {
@@ -74,8 +176,8 @@ public partial class OverlayWindow
                     System.Windows.Automation.AutomationProperties.SetName(selector, name + " " + monitor.DeviceName);
                     return selector;
                 }
-                (_, int nativeOutHeight, bool nativeClamped) = EffectiveOutputSize(monitor, 0);
-                int topDisplayHeight = nativeClamped ? nativeOutHeight : monitor.Height;
+                (_, int nativeOutHeight, _) = EffectiveOutputSize(monitor, 0, effectiveCodec);
+                int topDisplayHeight = Math.Min(nativeOutHeight, monitor.Height);
                 ResolutionChoice[] choices = new[] { new ResolutionChoice(0, topDisplayHeight + "p") }
                     .Concat(StandardOutputHeights.Where(height => height < topDisplayHeight).Select(height => new ResolutionChoice(height, height + "p"))).Reverse().ToArray();
                 var resolution = Selector(Localization.Text("Message.Resolution"), choices.Cast<object>().ToArray());
@@ -119,12 +221,12 @@ public partial class OverlayWindow
                 row.Fps.SelectedItem = profile.Fps;
                 row.Resolution.IsEnabled = row.Fps.IsEnabled = profile.Enabled;
                 ((FrameworkElement)row.Resolution.Parent).Visibility = profile.Enabled ? Visibility.Visible : Visibility.Collapsed;
-                (int outputWidth, int outputHeight, bool clamped) = EffectiveOutputSize(monitor, profile.OutputHeight);
+                (int outputWidth, int outputHeight, bool clamped) = EffectiveOutputSize(monitor, profile.OutputHeight, effectiveCodec);
                 if (clamped)
                 {
-                    row.H264LimitNote.Text = Localization.Format("Format.H264LimitNote", outputWidth, outputHeight, MonitorRecordingProfile.MaxH264Dimension);
+                    row.H264LimitNote.Text = Localization.Format("Format.CodecLimitNote", outputWidth, outputHeight, codecLabel, maxDimension);
                     row.H264LimitNote.Visibility = profile.Enabled ? Visibility.Visible : Visibility.Collapsed;
-                    row.Resolution.ToolTip = Localization.Format("Format.MonitorResolutionClamped", monitor.Width, monitor.Height, outputWidth, outputHeight, MonitorRecordingProfile.MaxH264Dimension);
+                    row.Resolution.ToolTip = Localization.Format("Format.MonitorResolutionClampedCodec", monitor.Width, monitor.Height, outputWidth, outputHeight, codecLabel, maxDimension);
                 }
                 else
                 {

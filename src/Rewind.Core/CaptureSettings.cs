@@ -7,36 +7,52 @@ namespace Rewind.Preview;
 public sealed record MonitorRecordingProfile(string DeviceName, bool Enabled, int Fps = 30, int OutputHeight = 0, string? Identity = null)
 {
     public const int MaxH264Dimension = 4096;
+    public const int MaxHighResDimension = 8192;
 
-    public static (int Width, int Height, bool ClampedForH264) ClampOutputSize(int width, int height)
+    public static bool IsHighResCodec(string? codec) =>
+        string.Equals(codec, "hevc", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(codec, "av1", StringComparison.OrdinalIgnoreCase);
+
+    public static int MaxDimensionForCodec(string? codec) =>
+        IsHighResCodec(codec) ? MaxHighResDimension : MaxH264Dimension;
+
+    public static int MaxHeightForCodec(string? codec) =>
+        IsHighResCodec(codec) ? MaxHighResDimension : 1440;
+
+    public static (int Width, int Height, bool ClampedForH264) ClampOutputSize(int width, int height) =>
+        ClampOutputSize(width, height, "h264");
+
+    public static (int Width, int Height, bool Clamped) ClampOutputSize(int width, int height, string codec)
     {
         if (width <= 0 || height <= 0) return (2, 2, false);
+        int maxDimension = MaxDimensionForCodec(codec);
         int longest = Math.Max(width, height);
-        bool clamped = longest > MaxH264Dimension;
+        bool clamped = longest > maxDimension;
         if (clamped)
         {
-            double scale = MaxH264Dimension / (double)longest;
-            int scaledWidth = Math.Clamp((int)Math.Round(width * scale / 2.0) * 2, 2, MaxH264Dimension);
-            int scaledHeight = Math.Clamp((int)Math.Round(height * scale / 2.0) * 2, 2, MaxH264Dimension);
+            double scale = maxDimension / (double)longest;
+            int scaledWidth = Math.Clamp((int)Math.Round(width * scale / 2.0) * 2, 2, maxDimension);
+            int scaledHeight = Math.Clamp((int)Math.Round(height * scale / 2.0) * 2, 2, maxDimension);
             return (scaledWidth, scaledHeight, true);
         }
-        int evenWidth = Math.Clamp((int)Math.Round(width / 2.0) * 2, 2, MaxH264Dimension);
-        int evenHeight = Math.Clamp((int)Math.Round(height / 2.0) * 2, 2, MaxH264Dimension);
+        int evenWidth = Math.Clamp((int)Math.Round(width / 2.0) * 2, 2, maxDimension);
+        int evenHeight = Math.Clamp((int)Math.Round(height / 2.0) * 2, 2, maxDimension);
         return (evenWidth, evenHeight, false);
     }
 
-    public (int Width, int Height) OutputSize(int nativeWidth, int nativeHeight)
+    public (int Width, int Height) OutputSize(int nativeWidth, int nativeHeight, string codec = "h264")
     {
         if (nativeWidth <= 0 || nativeHeight <= 0) return (2, 2);
-        int height = Math.Min(1440, OutputHeight == 0 ? nativeHeight : Math.Min(OutputHeight, nativeHeight));
+        int maxHeight = MaxHeightForCodec(codec);
+        int height = Math.Min(maxHeight, OutputHeight == 0 ? nativeHeight : Math.Min(OutputHeight, nativeHeight));
         int rawWidth = Math.Max(2, (int)Math.Round(nativeWidth * (double)height / nativeHeight / 2.0) * 2);
         int rawHeight = Math.Max(2, height / 2 * 2);
-        (int clampedWidth, int clampedHeight, _) = ClampOutputSize(rawWidth, rawHeight);
+        (int clampedWidth, int clampedHeight, _) = ClampOutputSize(rawWidth, rawHeight, codec);
         return (clampedWidth, clampedHeight);
     }
     public void Validate()
     {
-        if (string.IsNullOrWhiteSpace(DeviceName) || Fps is not (30 or 60 or 120) || OutputHeight is not (0 or 360 or 480 or 720 or 1080 or 1440))
+        if (string.IsNullOrWhiteSpace(DeviceName) || Fps is not (30 or 60 or 120) || OutputHeight is not (0 or 360 or 480 or 720 or 1080 or 1440 or 2160))
             throw new ArgumentException(Localization.Text("Message.InvalidMonitorProfile"));
     }
 }
@@ -47,9 +63,18 @@ public sealed record CaptureSettings(string MonitorDeviceName, int Fps, int Hist
     int? PreferredReplaySeconds = null, MonitorRecordingProfile[]? MonitorProfiles = null, string FileNameFormat = ReplayFileName.DefaultFormat)
 {
     public const int MaxH264Dimension = MonitorRecordingProfile.MaxH264Dimension;
+    public const int MaxHighResDimension = MonitorRecordingProfile.MaxHighResDimension;
     public static (int Width, int Height, bool ClampedForH264) ClampOutputSize(int width, int height) =>
         MonitorRecordingProfile.ClampOutputSize(width, height);
+    public static (int Width, int Height, bool Clamped) ClampOutputSize(int width, int height, string codec) =>
+        MonitorRecordingProfile.ClampOutputSize(width, height, codec);
+    public static string ResolveVideoCodec(string? requested, bool hevcSupported) => requested switch
+    {
+        "h264" or "hevc" or "av1" => requested,
+        _ => hevcSupported ? "hevc" : "h264",
+    };
     public string? ShadowPlayDirectory { get; init; }
+    public string VideoCodec { get; init; } = "auto";
 
     internal string EffectiveFileNameFormat => ShadowPlayDirectory is null ? FileNameFormat : ReplayFileName.DefaultFormat;
 
@@ -141,6 +166,8 @@ public sealed record CaptureSettings(string MonitorDeviceName, int Fps, int Hist
         if (!IsValidAbsoluteDirectory(StorageRoot)) throw new ArgumentException(Localization.Text("Message.TheStorageFolderPathIsIncomplete"));
         if (ShadowPlayDirectory is not null && !IsValidAbsoluteDirectory(ShadowPlayDirectory))
             throw new ArgumentException(Localization.Text("Message.TheShadowplayFolderPathIsInvalid"));
+        if (VideoCodec is not ("auto" or "h264" or "hevc" or "av1"))
+            throw new ArgumentException(Localization.Text("Message.InvalidVideoCodec"));
         foreach (MonitorRecordingProfile profile in ResolveMonitorProfiles()) profile.Validate();
         if (ResolveMonitorProfiles().Select(profile => profile.Identity ?? profile.DeviceName).Distinct().Count() != ResolveMonitorProfiles().Count)
             throw new ArgumentException(Localization.Text("Message.TheMonitorIsListedTwice"));

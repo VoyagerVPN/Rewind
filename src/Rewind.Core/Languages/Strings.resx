@@ -1467,6 +1467,15 @@
   <data name="Format.AudioDiagnosticsWakeDelay" xml:space="preserve"><value>Sender delay: max {0:F0} ms</value></data>
   <data name="Format.H264LimitNote" xml:space="preserve"><value>Output is limited to {0} × {1} (H.264 hardware encoder limit: {2} px).</value></data>
   <data name="Format.MonitorResolutionClamped" xml:space="preserve"><value>Source: {0} × {1}. Output limited to {2} × {3} (H.264 max {4} px).</value></data>
+  <data name="Format.CodecLimitNote" xml:space="preserve"><value>Output is limited to {0} × {1} ({2} hardware encoder limit: {3} px).</value></data>
+  <data name="Format.MonitorResolutionClampedCodec" xml:space="preserve"><value>Source: {0} × {1}. Output limited to {2} × {3} ({4} max {5} px).</value></data>
+  <data name="Format.VideoCodecEffective" xml:space="preserve"><value>Active codec: {0}</value></data>
+  <data name="Format.VideoCodecUnavailable" xml:space="preserve"><value>{0} (unavailable)</value></data>
+  <data name="Format.VideoCodecUnsupported" xml:space="preserve"><value>{0} is not supported by this GPU.</value></data>
+  <data name="Message.InvalidVideoCodec" xml:space="preserve"><value>Video codec must be Auto, H.264, HEVC or AV1.</value></data>
+  <data name="Message.VideoCodecAv1LegacyTransport" xml:space="preserve"><value>AV1 recording requires fMP4 transport and is not available yet.</value></data>
+  <data name="Ui.VideoCodec" xml:space="preserve"><value>Video codec</value></data>
+  <data name="Ui.VideoCodecAuto" xml:space="preserve"><value>Auto</value></data>
   <data name="Message.AudioDiagnosticsQueueNote" xml:space="preserve"><value>Queue is buffered audio. Gaps keep their timeline position; later packets do not shift.</value></data>
   <data name="Message.AudioDiagnosticsSessionScope" xml:space="preserve"><value>Maximums and losses are for the current session.</value></data>
   <data name="Message.AutostartDisabledInWindowsSettings" xml:space="preserve"><value>Autostart is disabled in Windows Task Manager or Settings. Turn this option on to re-enable it.</value></data>

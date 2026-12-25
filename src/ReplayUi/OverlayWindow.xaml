@@ -131,6 +131,18 @@
        <DockPanel Style="{StaticResource SettingsSectionHeader}"><StackPanel DockPanel.Dock="Right" Orientation="Horizontal"><Button Click="OnIdentifyMonitors" Style="{StaticResource IconButton}" ToolTip="{DynamicResource Ui.IdentifyMonitors}" AutomationProperties.Name="{DynamicResource Ui.IdentifyMonitors}"><ui:SymbolIcon Symbol="Desktop24" FontSize="17"/></Button><Button Click="OnRefreshMonitors" Style="{StaticResource IconButton}" ToolTip="{DynamicResource Ui.RefreshList}" AutomationProperties.Name="{DynamicResource Ui.RefreshMonitors}"><ui:SymbolIcon Symbol="ArrowClockwise24" FontSize="17"/></Button><Button Click="OnWindowsDisplay" Style="{StaticResource IconButton}" ToolTip="{DynamicResource Ui.WindowsDisplaySettings}" AutomationProperties.Name="{DynamicResource Ui.WindowsDisplaySettings}"><ui:SymbolIcon Symbol="Settings24" FontSize="17"/></Button></StackPanel><TextBlock x:Name="ScreensSettingsTitle" Text="{DynamicResource Ui.Screens}" Style="{StaticResource SettingsSectionTitle}" VerticalAlignment="Center"/></DockPanel>
        <Viewbox Stretch="Uniform" MaxHeight="190" Margin="0,10,0,0"><Canvas x:Name="MonitorLayout" Width="600" Height="240"/></Viewbox>
        <StackPanel x:Name="MonitorSwitches" Margin="0,18,0,0"/>
+       <StackPanel Margin="0,4,0,0">
+        <DockPanel>
+         <ComboBox x:Name="VideoCodecPicker" DockPanel.Dock="Right" Width="160" MinHeight="34" SelectionChanged="OnVideoCodecChanged" AutomationProperties.Name="{DynamicResource Ui.VideoCodec}">
+          <ComboBoxItem Content="{DynamicResource Ui.VideoCodecAuto}" Tag="auto"/>
+          <ComboBoxItem Content="H.264" Tag="h264"/>
+          <ComboBoxItem Content="HEVC" Tag="hevc"/>
+          <ComboBoxItem Content="AV1" Tag="av1"/>
+         </ComboBox>
+         <TextBlock Text="{DynamicResource Ui.VideoCodec}" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="12"/>
+        </DockPanel>
+        <TextBlock x:Name="VideoCodecNote" Foreground="{StaticResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="0,6,0,0" Visibility="Collapsed"/>
+       </StackPanel>
 
       </StackPanel>
       <StackPanel x:Name="AudioSettings" Visibility="Collapsed">

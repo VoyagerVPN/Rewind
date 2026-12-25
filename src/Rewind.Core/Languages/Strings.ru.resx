@@ -1467,6 +1467,15 @@
   <data name="Format.AudioDiagnosticsWakeDelay" xml:space="preserve"><value>Опоздание отправителя: максимум {0:F0} мс</value></data>
   <data name="Format.H264LimitNote" xml:space="preserve"><value>Вывод ограничен до {0} × {1} (аппаратный лимит H.264 — {2} px).</value></data>
   <data name="Format.MonitorResolutionClamped" xml:space="preserve"><value>Исходное: {0} × {1}. Вывод ограничен до {2} × {3} (максимум H.264 — {4} px).</value></data>
+  <data name="Format.CodecLimitNote" xml:space="preserve"><value>Вывод ограничен до {0} × {1} (аппаратный лимит {2} — {3} px).</value></data>
+  <data name="Format.MonitorResolutionClampedCodec" xml:space="preserve"><value>Исходное: {0} × {1}. Вывод ограничен до {2} × {3} (максимум {4} — {5} px).</value></data>
+  <data name="Format.VideoCodecEffective" xml:space="preserve"><value>Активный кодек: {0}</value></data>
+  <data name="Format.VideoCodecUnavailable" xml:space="preserve"><value>{0} (недоступен)</value></data>
+  <data name="Format.VideoCodecUnsupported" xml:space="preserve"><value>{0} не поддерживается этой видеокартой.</value></data>
+  <data name="Message.InvalidVideoCodec" xml:space="preserve"><value>Видеокодек должен быть Авто, H.264, HEVC или AV1.</value></data>
+  <data name="Message.VideoCodecAv1LegacyTransport" xml:space="preserve"><value>Запись в AV1 требует контейнер fMP4 и пока недоступна.</value></data>
+  <data name="Ui.VideoCodec" xml:space="preserve"><value>Видеокодек</value></data>
+  <data name="Ui.VideoCodecAuto" xml:space="preserve"><value>Авто</value></data>
   <data name="Message.AudioDiagnosticsQueueNote" xml:space="preserve"><value>Очередь — накопленный звук. Пропуски сохраняют место на временной шкале; следующие пакеты не сдвигаются.</value></data>
   <data name="Message.AudioDiagnosticsSessionScope" xml:space="preserve"><value>Максимумы и потери — за текущий сеанс.</value></data>
   <data name="Message.AutostartDisabledInWindowsSettings" xml:space="preserve"><value>Автозапуск отключён в Диспетчере задач или параметрах Windows. Включите переключатель снова, чтобы восстановить его.</value></data>

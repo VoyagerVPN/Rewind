@@ -5,6 +5,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <cwchar>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -18,6 +20,64 @@
 #include <vector>
 #include "FrameTiming.h"
 #include "PacketQueue.h"
+
+enum class VideoCodec { H264, Hevc, Av1 };
+
+struct CodecCapability {
+    VideoCodec codec = VideoCodec::H264;
+    bool supported = false;
+    UINT minWidth = 0;
+    UINT minHeight = 0;
+    UINT maxWidth = 0;
+    UINT maxHeight = 0;
+};
+
+inline const char* videoCodecName(VideoCodec codec) noexcept {
+    switch (codec) {
+        case VideoCodec::H264: return "h264";
+        case VideoCodec::Hevc: return "hevc";
+        case VideoCodec::Av1: return "av1";
+    }
+    return "h264";
+}
+
+inline const char* videoCodecDisplayName(VideoCodec codec) noexcept {
+    switch (codec) {
+        case VideoCodec::H264: return "H.264";
+        case VideoCodec::Hevc: return "HEVC";
+        case VideoCodec::Av1: return "AV1";
+    }
+    return "H.264";
+}
+
+inline GUID videoCodecGuid(VideoCodec codec) noexcept {
+    switch (codec) {
+        case VideoCodec::H264: return NV_ENC_CODEC_H264_GUID;
+        case VideoCodec::Hevc: return NV_ENC_CODEC_HEVC_GUID;
+        case VideoCodec::Av1: return NV_ENC_CODEC_AV1_GUID;
+    }
+    return NV_ENC_CODEC_H264_GUID;
+}
+
+inline UINT videoCodecMaxDimensionCap(VideoCodec codec) noexcept {
+    return codec == VideoCodec::H264 ? 4096U : 8192U;
+}
+
+inline bool parseVideoCodec(const wchar_t* text, VideoCodec& out) noexcept {
+    if (!text || !*text) return false;
+    std::string lower;
+    for (const wchar_t* p = text; *p; ++p) {
+        wchar_t ch = *p;
+        if (ch < 0 || ch > 127) return false;
+        if (ch >= L'A' && ch <= L'Z') ch = (wchar_t)(ch - L'A' + L'a');
+        lower.push_back((char)ch);
+        if (lower.size() > 8) return false;
+    }
+    if (lower == "h264") { out = VideoCodec::H264; return true; }
+    if (lower == "hevc") { out = VideoCodec::Hevc; return true; }
+    if (lower == "av1") { out = VideoCodec::Av1; return true; }
+    return false;
+}
 
 // Общий проверенный NVENC-тракт. Полноразмерные изображения остаются в видеопамяти.
 class Encoder {
@@ -76,6 +136,7 @@ class Encoder {
     HANDLE abortEvent = nullptr;
     HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     UINT width, height;
+    VideoCodec codec = VideoCodec::H264;
     bool nv12 = false;
     double frequency;
     std::function<void(const unsigned char*, size_t, uint64_t, bool, const std::atomic<bool>&)> sink;
@@ -180,8 +241,84 @@ class Encoder {
         if (library) { FreeLibrary(library); library = nullptr; }
     }
 
+    static bool hasEncodeGuid(const std::vector<GUID>& guids, const GUID& target) noexcept {
+        for (const GUID& guid : guids) {
+            if (std::memcmp(&guid, &target, sizeof(GUID)) == 0) return true;
+        }
+        return false;
+    }
+
+    static std::vector<GUID> listEncodeGuids(const NV_ENCODE_API_FUNCTION_LIST& fn, void* session) {
+        uint32_t count = 0;
+        nv(fn.nvEncGetEncodeGUIDCount(session, &count));
+        if (count == 0) return {};
+        std::vector<GUID> guids(count);
+        uint32_t returned = 0;
+        nv(fn.nvEncGetEncodeGUIDs(session, guids.data(), count, &returned));
+        guids.resize(returned);
+        return guids;
+    }
+
+    static int queryCodecCap(const NV_ENCODE_API_FUNCTION_LIST& fn, void* session, const GUID& guid, NV_ENC_CAPS cap) {
+        NV_ENC_CAPS_PARAM param = {};
+        param.version = NV_ENC_CAPS_PARAM_VER;
+        param.capsToQuery = cap;
+        int value = 0;
+        nv(fn.nvEncGetEncodeCaps(session, guid, &param, &value));
+        return value;
+    }
+
 public:
     static constexpr size_t packetByteLimit = 16 * 1024 * 1024;
+
+    static std::vector<CodecCapability> queryCodecs(ID3D11Device* d) {
+        if (!d) throw std::invalid_argument("Direct3D device is null");
+        std::vector<CodecCapability> results = {
+            { VideoCodec::H264, false, 0, 0, 0, 0 },
+            { VideoCodec::Hevc, false, 0, 0, 0, 0 },
+            { VideoCodec::Av1, false, 0, 0, 0, 0 },
+        };
+        struct SessionGuard {
+            HMODULE module = nullptr;
+            NV_ENCODE_API_FUNCTION_LIST fn = {};
+            void* session = nullptr;
+            ~SessionGuard() noexcept {
+                if (session && fn.nvEncDestroyEncoder) fn.nvEncDestroyEncoder(session);
+                if (module) FreeLibrary(module);
+            }
+        } guard;
+        guard.module = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!guard.module) return results;
+        auto create = reinterpret_cast<NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*)>(GetProcAddress(guard.module, "NvEncodeAPICreateInstance"));
+        if (!create) return results;
+        guard.fn.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        if (create(&guard.fn) != NV_ENC_SUCCESS) return results;
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open = {};
+        open.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        open.device = d;
+        open.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+        open.apiVersion = NVENCAPI_VERSION;
+        const NVENCSTATUS openStatus = guard.fn.nvEncOpenEncodeSessionEx(&open, &guard.session);
+        if (openStatus == NV_ENC_ERR_NO_ENCODE_DEVICE || openStatus == NV_ENC_ERR_UNSUPPORTED_DEVICE) return results;
+        nv(openStatus);
+
+        const std::vector<GUID> guids = listEncodeGuids(guard.fn, guard.session);
+        for (CodecCapability& entry : results) {
+            const GUID guid = videoCodecGuid(entry.codec);
+            if (!hasEncodeGuid(guids, guid)) continue;
+            entry.supported = true;
+            const int minW = queryCodecCap(guard.fn, guard.session, guid, NV_ENC_CAPS_WIDTH_MIN);
+            const int minH = queryCodecCap(guard.fn, guard.session, guid, NV_ENC_CAPS_HEIGHT_MIN);
+            const int maxW = queryCodecCap(guard.fn, guard.session, guid, NV_ENC_CAPS_WIDTH_MAX);
+            const int maxH = queryCodecCap(guard.fn, guard.session, guid, NV_ENC_CAPS_HEIGHT_MAX);
+            const UINT capLimit = videoCodecMaxDimensionCap(entry.codec);
+            entry.minWidth = minW > 0 ? (UINT)minW : 0U;
+            entry.minHeight = minH > 0 ? (UINT)minH : 0U;
+            entry.maxWidth = maxW > 0 ? (std::min)((UINT)maxW, capLimit) : capLimit;
+            entry.maxHeight = maxH > 0 ? (std::min)((UINT)maxH, capLimit) : capLimit;
+        }
+        return results;
+    }
 
     static uint32_t computeMaxBitRate(UINT w, UINT h, int fps) noexcept {
         // Верхний предел битрейта пропорционален разрешению и FPS (~0.225 бит/пиксель,
@@ -260,8 +397,9 @@ public:
 
     Encoder(ID3D11Device* d, UINT w, UINT h, int fps, double hz,
         std::function<void(const unsigned char*, size_t, uint64_t, bool, const std::atomic<bool>&)> outputSink = {},
-        bool useNv12 = false, int64_t epoch = 0, std::function<void(ImageTiming)> observer = {})
-        : device(d), width(w), height(h), nv12(useNv12), frequency(hz), sink(std::move(outputSink)), epoch100ns(epoch), imageObserver(std::move(observer)) {
+        bool useNv12 = false, int64_t epoch = 0, std::function<void(ImageTiming)> observer = {},
+        VideoCodec videoCodec = VideoCodec::H264)
+        : device(d), width(w), height(h), codec(videoCodec), nv12(useNv12), frequency(hz), sink(std::move(outputSink)), epoch100ns(epoch), imageObserver(std::move(observer)) {
         try {
             if (!device) throw std::invalid_argument("Direct3D device is null");
             abortEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -279,26 +417,26 @@ public:
             open.apiVersion = NVENCAPI_VERSION;
             nv(api.nvEncOpenEncodeSessionEx(&open, &encoder));
 
-            auto queryCap = [&](NV_ENC_CAPS cap) -> int {
-                NV_ENC_CAPS_PARAM param = {};
-                param.version = NV_ENC_CAPS_PARAM_VER;
-                param.capsToQuery = cap;
-                int value = 0;
-                nv(api.nvEncGetEncodeCaps(encoder, NV_ENC_CODEC_H264_GUID, &param, &value));
-                return value;
-            };
-            const int maxWidth = queryCap(NV_ENC_CAPS_WIDTH_MAX);
-            const int maxHeight = queryCap(NV_ENC_CAPS_HEIGHT_MAX);
-            const int minWidth = queryCap(NV_ENC_CAPS_WIDTH_MIN);
-            const int minHeight = queryCap(NV_ENC_CAPS_HEIGHT_MIN);
-            const UINT effectiveMaxWidth = maxWidth > 0 ? (UINT)maxWidth : 4096U;
-            const UINT effectiveMaxHeight = maxHeight > 0 ? (UINT)maxHeight : 4096U;
+            const GUID encodeGUID = videoCodecGuid(codec);
+            const char* codecLabel = videoCodecDisplayName(codec);
+            const std::vector<GUID> supportedGuids = listEncodeGuids(api, encoder);
+            if (!hasEncodeGuid(supportedGuids, encodeGUID)) {
+                throw std::runtime_error(std::string("NVENC ") + codecLabel + " encoding is not supported by this GPU");
+            }
+
+            const int maxWidth = queryCodecCap(api, encoder, encodeGUID, NV_ENC_CAPS_WIDTH_MAX);
+            const int maxHeight = queryCodecCap(api, encoder, encodeGUID, NV_ENC_CAPS_HEIGHT_MAX);
+            const int minWidth = queryCodecCap(api, encoder, encodeGUID, NV_ENC_CAPS_WIDTH_MIN);
+            const int minHeight = queryCodecCap(api, encoder, encodeGUID, NV_ENC_CAPS_HEIGHT_MIN);
+            const UINT capLimit = videoCodecMaxDimensionCap(codec);
+            const UINT effectiveMaxWidth = maxWidth > 0 ? (std::min)((UINT)maxWidth, capLimit) : capLimit;
+            const UINT effectiveMaxHeight = maxHeight > 0 ? (std::min)((UINT)maxHeight, capLimit) : capLimit;
             const UINT effectiveMinWidth = minWidth > 0 ? (UINT)minWidth : 0U;
             const UINT effectiveMinHeight = minHeight > 0 ? (UINT)minHeight : 0U;
             if (w > effectiveMaxWidth || h > effectiveMaxHeight || w < effectiveMinWidth || h < effectiveMinHeight) {
                 throw std::runtime_error(
                     "Capture resolution " + std::to_string(w) + "x" + std::to_string(h) +
-                    " is outside NVENC H.264 limits (" +
+                    " is outside NVENC " + codecLabel + " limits (" +
                     std::to_string(effectiveMinWidth) + "x" + std::to_string(effectiveMinHeight) + ".." +
                     std::to_string(effectiveMaxWidth) + "x" + std::to_string(effectiveMaxHeight) + ")");
             }
@@ -306,34 +444,68 @@ public:
             NV_ENC_PRESET_CONFIG preset = {};
             preset.version = NV_ENC_PRESET_CONFIG_VER;
             preset.presetCfg.version = NV_ENC_CONFIG_VER;
-            nv(api.nvEncGetEncodePresetConfigEx(encoder, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY, &preset));
+            nv(api.nvEncGetEncodePresetConfigEx(encoder, encodeGUID, NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY, &preset));
             NV_ENC_CONFIG config = preset.presetCfg;
-            std::fprintf(stderr, "{\"presetMultipass\":%u,\"spatialAQ\":%u,\"temporalAQ\":%u}\n",
-                (unsigned)config.rcParams.multiPass, (unsigned)config.rcParams.enableAQ, (unsigned)config.rcParams.enableTemporalAQ);
-            config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+            std::fprintf(stderr, "{\"presetMultipass\":%u,\"spatialAQ\":%u,\"temporalAQ\":%u,\"codec\":\"%s\"}\n",
+                (unsigned)config.rcParams.multiPass, (unsigned)config.rcParams.enableAQ, (unsigned)config.rcParams.enableTemporalAQ,
+                videoCodecName(codec));
             config.gopLength = (uint32_t)fps * 2U;
             config.frameIntervalP = 1;
             const uint32_t maxBitRate = computeMaxBitRate(w, h, fps);
             config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
             config.rcParams.averageBitRate = 0;
             config.rcParams.maxBitRate = maxBitRate;
-            config.rcParams.targetQuality = 18;
+            config.rcParams.targetQuality = (codec == VideoCodec::H264) ? 18 : 20;
             config.rcParams.enableLookahead = 0;
-            config.encodeCodecConfig.h264Config.idrPeriod = (uint32_t)fps * 2U;
-            config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
-            config.encodeCodecConfig.h264Config.outputAUD = 1;
-            auto& vui = config.encodeCodecConfig.h264Config.h264VUIParameters;
-            vui.videoSignalTypePresentFlag = 1;
-            vui.videoFormat = (NV_ENC_VUI_VIDEO_FORMAT)5;
-            vui.videoFullRangeFlag = 0;
-            vui.colourDescriptionPresentFlag = 1;
-            vui.colourPrimaries = (NV_ENC_VUI_COLOR_PRIMARIES)1;
-            vui.transferCharacteristics = (NV_ENC_VUI_TRANSFER_CHARACTERISTIC)13;
-            vui.colourMatrix = (NV_ENC_VUI_MATRIX_COEFFS)6;
+
+            if (codec == VideoCodec::H264) {
+                config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+                auto& h264 = config.encodeCodecConfig.h264Config;
+                h264.idrPeriod = (uint32_t)fps * 2U;
+                h264.repeatSPSPPS = 1;
+                h264.outputAUD = 1;
+                auto& vui = h264.h264VUIParameters;
+                vui.videoSignalTypePresentFlag = 1;
+                vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+                vui.videoFullRangeFlag = 0;
+                vui.colourDescriptionPresentFlag = 1;
+                vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+                vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
+                vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;
+            } else if (codec == VideoCodec::Hevc) {
+                config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+                auto& hevc = config.encodeCodecConfig.hevcConfig;
+                hevc.idrPeriod = (uint32_t)fps * 2U;
+                hevc.repeatSPSPPS = 1;
+                hevc.outputAUD = 1;
+                hevc.chromaFormatIDC = 1;
+                hevc.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+                hevc.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+                auto& vui = hevc.hevcVUIParameters;
+                vui.videoSignalTypePresentFlag = 1;
+                vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+                vui.videoFullRangeFlag = 0;
+                vui.colourDescriptionPresentFlag = 1;
+                vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+                vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
+                vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;
+            } else {
+                config.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+                auto& av1 = config.encodeCodecConfig.av1Config;
+                av1.idrPeriod = (uint32_t)fps * 2U;
+                av1.repeatSeqHdr = 1;
+                av1.chromaFormatIDC = 1;
+                av1.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+                av1.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+                av1.colorRange = 0;
+                av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+                av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
+                av1.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_SMPTE170M;
+            }
 
             NV_ENC_INITIALIZE_PARAMS init = {};
             init.version = NV_ENC_INITIALIZE_PARAMS_VER;
-            init.encodeGUID = NV_ENC_CODEC_H264_GUID;
+            init.encodeGUID = encodeGUID;
             init.presetGUID = NV_ENC_PRESET_P4_GUID;
             init.encodeWidth = init.darWidth = w;
             init.encodeHeight = init.darHeight = h;
@@ -379,8 +551,8 @@ public:
                 slot.eventRegistered = true;
                 free.push_back(i);
             }
-            std::fprintf(stderr, "{\"encoderResources\":true,\"slots\":%zu,\"width\":%u,\"height\":%u,\"pixelFormat\":\"%s\",\"maxBitRate\":%u}\n",
-                slotCount, w, h, nv12 ? "nv12" : "argb", (unsigned)maxBitRate);
+            std::fprintf(stderr, "{\"encoderResources\":true,\"slots\":%zu,\"width\":%u,\"height\":%u,\"pixelFormat\":\"%s\",\"codec\":\"%s\",\"maxBitRate\":%u}\n",
+                slotCount, w, h, nv12 ? "nv12" : "argb", videoCodecName(codec), (unsigned)maxBitRate);
 
             packetQueue = std::make_unique<PacketQueue>(packetByteLimit, 20000000, std::chrono::milliseconds(2000),
                 [this](const Packet& packet, const std::atomic<bool>& cancelled) {

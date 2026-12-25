@@ -195,6 +195,67 @@ public sealed class CaptureSettingsAndApplicationTests
     }
 
     [Fact]
+    public void VideoCodecDefaultsToAutoAndRoundTrips()
+    {
+        using var temp = new TempDirectory("rewind-settings-codec");
+        temp.EnsureCreated();
+        string path = temp.Combine("settings.json");
+        var settingsFile = new CaptureSettingsFile(path);
+        CaptureSettings defaults = CreateDefaultSettings(temp.Path);
+
+        Assert.Equal("auto", defaults.VideoCodec);
+        File.WriteAllText(path, JsonSerializer.Serialize(defaults).Replace(",\"VideoCodec\":\"auto\"", "", StringComparison.Ordinal));
+        Assert.Equal("auto", settingsFile.Load()!.VideoCodec);
+
+        foreach (string codec in new[] { "auto", "h264", "hevc", "av1" })
+        {
+            CaptureSettings updated = defaults with { VideoCodec = codec };
+            settingsFile.Save(updated);
+            CaptureSettings loaded = settingsFile.Load()!;
+            Assert.Equal(codec, loaded.VideoCodec);
+            Assert.True(updated.HasSameValues(loaded));
+        }
+
+        Assert.False(defaults.HasSameValues(defaults with { VideoCodec = "hevc" }));
+        Assert.Throws<ArgumentException>(() => settingsFile.Save(defaults with { VideoCodec = "vp9" }));
+        Assert.Throws<ArgumentException>(() => settingsFile.Save(defaults with { VideoCodec = "" }));
+    }
+
+    [Fact]
+    public void ResolveVideoCodecPrefersHevcWhenSupported()
+    {
+        Assert.Equal("hevc", CaptureSettings.ResolveVideoCodec("auto", hevcSupported: true));
+        Assert.Equal("h264", CaptureSettings.ResolveVideoCodec("auto", hevcSupported: false));
+        Assert.Equal("h264", CaptureSettings.ResolveVideoCodec("h264", hevcSupported: true));
+        Assert.Equal("hevc", CaptureSettings.ResolveVideoCodec("hevc", hevcSupported: false));
+        Assert.Equal("av1", CaptureSettings.ResolveVideoCodec("av1", hevcSupported: true));
+    }
+
+    [Fact]
+    public void HevcAndAv1Allow4KAndUltrawideUpTo8192()
+    {
+        var nativeProfile = new MonitorRecordingProfile("DISPLAY1", true, 120, OutputHeight: 0);
+        var uhdProfile = new MonitorRecordingProfile("DISPLAY1", true, 60, OutputHeight: 2160);
+        uhdProfile.Validate();
+
+        foreach (string codec in new[] { "hevc", "av1" })
+        {
+            Assert.Equal((3840, 2160), nativeProfile.OutputSize(3840, 2160, codec));
+            Assert.Equal((3840, 2160), uhdProfile.OutputSize(3840, 2160, codec));
+            Assert.Equal((5120, 1440), nativeProfile.OutputSize(5120, 1440, codec));
+            Assert.Equal((7680, 4320), nativeProfile.OutputSize(7680, 4320, codec));
+            (int clampedW, int clampedH, bool clamped) = CaptureSettings.ClampOutputSize(10240, 2880, codec);
+            Assert.True(clamped);
+            Assert.Equal((8192, 2304), (clampedW, clampedH));
+        }
+
+        Assert.Equal((2560, 1440), uhdProfile.OutputSize(3840, 2160, "h264"));
+        (int h264W, int h264H, bool h264Clamped) = CaptureSettings.ClampOutputSize(5120, 1440, "h264");
+        Assert.True(h264Clamped);
+        Assert.Equal((4096, 1152), (h264W, h264H));
+    }
+
+    [Fact]
     public void MinecraftReplayUsesGameNameInsteadOfJavaRuntime()
     {
         Assert.Equal("Minecraft", CaptureApplication.ResolveName("javaw", "OpenJDK Platform 25.0.5", "GLFW30", "Minecraft* 26.2 - Private world"));

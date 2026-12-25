@@ -41,6 +41,11 @@ public partial class OverlayWindow
     }
 
     private bool _draftVideoEnabled = true;
+    private string _draftVideoCodec = "auto";
+    private bool _syncingVideoCodec;
+    private IReadOnlyList<VideoCodecCapability> _codecCapabilities = NativeCaptureBridge.FallbackCodecs;
+    private int _codecCapabilitiesAdapter = -1;
+    private bool _codecQueryInFlight;
     private string? _lastMonitorLayoutState;
     private ReplayIntervals _intervals = new(120, [30, 60, 90, 120], 120);
 
@@ -54,9 +59,12 @@ public partial class OverlayWindow
         catch (Exception error) when (error is IOException or JsonException or ArgumentException)
         { SettingsMessageText.Text = Localization.Text("Message.CouldNotLoadSettings") + error.Message; }
         _draftVideoEnabled = _captureSettings?.CaptureVideo ?? true;
+        _draftVideoCodec = _captureSettings?.VideoCodec ?? "auto";
         if (_captureSettings is not null)
             foreach (MonitorRecordingProfile profile in _captureSettings.ResolveMonitorProfiles()) _monitorProfiles[ProfileKey(profile)] = profile;
         RefreshMonitors();
+        SyncVideoCodecPicker();
+        _ = RefreshCodecCapabilitiesAsync();
         SeedInitialMicrophoneChoice();
         RefreshAudioDevices();
         if (_captureSettings is CaptureSettings settings)
@@ -139,7 +147,7 @@ public partial class OverlayWindow
             Brush green = new SolidColorBrush(Color.FromRgb(164, 184, 158));
             var content = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
             content.Children.Add(new TextBlock { Text = MonitorNumber(monitor.DeviceName), FontSize = 24, HorizontalAlignment = HorizontalAlignment.Center });
-            (int outputWidth, int outputHeight) = profile.OutputSize(monitor.Width, monitor.Height);
+            (int outputWidth, int outputHeight) = profile.OutputSize(monitor.Width, monitor.Height, EffectiveVideoCodec());
             if (enabled)
             {
                 content.Children.Add(new TextBlock { Text = $"{outputWidth} × {outputHeight}", FontSize = 13, HorizontalAlignment = HorizontalAlignment.Center });
@@ -175,7 +183,7 @@ public partial class OverlayWindow
         SettingsView.Visibility = opening ? Visibility.Visible : Visibility.Collapsed;
         SettingsLabel.Text = opening ? Localization.Text("Message.Back") : Localization.Text("Ui.Settings");
         SettingsGlyph.Symbol = opening ? Wpf.Ui.Controls.SymbolRegular.ArrowLeft24 : Wpf.Ui.Controls.SymbolRegular.Settings24;
-        if (opening) { RefreshMonitors(); RefreshAudioDevices(); RefreshAutostartPresentation(); }
+        if (opening) { RefreshMonitors(); _ = RefreshCodecCapabilitiesAsync(); RefreshAudioDevices(); RefreshAutostartPresentation(); }
         else { CancelAllHotkeyCaptures(); RenderClipCards(); }
     }
 
@@ -254,6 +262,7 @@ public partial class OverlayWindow
             _intervals.PreferredDefaultSeconds, profiles, FilenameFormatInput.Text)
         {
             ShadowPlayDirectory = ShadowPlayEnabled.IsChecked == true ? ShadowPlayPath.Text.Trim() : null,
+            VideoCodec = _draftVideoCodec,
         };
         if (settings.CaptureMicrophone && MicrophonePicker.SelectedItem is not AudioDeviceChoice)
             throw new ArgumentException(Localization.Text("Message.NoRecordingMicrophoneIsSelected"));

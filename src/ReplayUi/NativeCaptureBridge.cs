@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
@@ -9,12 +10,70 @@ using System.Text.Json;
 
 namespace Rewind.Preview;
 
+internal sealed record VideoCodecCapability(string Codec, bool Supported, int MinWidth, int MinHeight, int MaxWidth, int MaxHeight);
+
 // Через pipe проходят только сжатые пакеты с исходными временными метками.
 internal sealed class NativeCaptureBridge : IAsyncDisposable
 {
     private const long MaxLogBytes = 2 * 1024 * 1024;
     private static readonly TimeSpan RecoveryLimit = TimeSpan.FromMinutes(1);
     private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+    private static readonly ConcurrentDictionary<int, IReadOnlyList<VideoCodecCapability>> CodecCache = new();
+    internal static IReadOnlyList<VideoCodecCapability> FallbackCodecs { get; } =
+    [
+        new("h264", true, 0, 0, MonitorRecordingProfile.MaxH264Dimension, MonitorRecordingProfile.MaxH264Dimension),
+        new("hevc", false, 0, 0, 0, 0),
+        new("av1", false, 0, 0, 0, 0),
+    ];
+
+    public static async Task<IReadOnlyList<VideoCodecCapability>> QueryCodecsAsync(int adapterIndex, CancellationToken cancellation = default)
+    {
+        string json = await CaptureProcesses.RunAsync(AppVersion.WorkerPath,
+            ["--query-codecs", adapterIndex.ToString(CultureInfo.InvariantCulture)],
+            TimeSpan.FromSeconds(5), cancellation: cancellation).ConfigureAwait(false);
+        using JsonDocument document = JsonDocument.Parse(json);
+        if (!document.RootElement.TryGetProperty("codecs", out JsonElement codecsElement) || codecsElement.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("Invalid codec capability response from capture worker.");
+        var result = new List<VideoCodecCapability>();
+        foreach (JsonElement entry in codecsElement.EnumerateArray())
+        {
+            if (!entry.TryGetProperty("codec", out JsonElement codecElement) || codecElement.GetString() is not string codec ||
+                !entry.TryGetProperty("supported", out JsonElement supportedElement) ||
+                supportedElement.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                throw new InvalidDataException("Invalid codec entry from capture worker.");
+            int minWidth = entry.TryGetProperty("minWidth", out JsonElement minW) && minW.TryGetInt32(out int mw) ? mw : 0;
+            int minHeight = entry.TryGetProperty("minHeight", out JsonElement minH) && minH.TryGetInt32(out int mh) ? mh : 0;
+            int maxWidth = entry.TryGetProperty("maxWidth", out JsonElement maxW) && maxW.TryGetInt32(out int xw) ? xw : 0;
+            int maxHeight = entry.TryGetProperty("maxHeight", out JsonElement maxH) && maxH.TryGetInt32(out int xh) ? xh : 0;
+            result.Add(new(codec, supportedElement.GetBoolean(), minWidth, minHeight, maxWidth, maxHeight));
+        }
+        return result.Count > 0 ? result : throw new InvalidDataException("Empty codec capability list from capture worker.");
+    }
+
+    public static async Task<IReadOnlyList<VideoCodecCapability>> GetOrQueryCodecsAsync(int adapterIndex,
+        Action<Exception>? onError = null, CancellationToken cancellation = default)
+    {
+        if (CodecCache.TryGetValue(adapterIndex, out IReadOnlyList<VideoCodecCapability>? cached))
+            return cached;
+        try
+        {
+            IReadOnlyList<VideoCodecCapability> probed = await QueryCodecsAsync(adapterIndex, cancellation).ConfigureAwait(false);
+            CodecCache[adapterIndex] = probed;
+            return probed;
+        }
+        catch (Exception error) when (error is InvalidOperationException or IOException or InvalidDataException or JsonException or Win32Exception or OperationCanceledException)
+        {
+            onError?.Invoke(error);
+            return FallbackCodecs;
+        }
+    }
+
+    public static IReadOnlyList<VideoCodecCapability> GetOrQueryCodecs(int adapterIndex, Action<Exception>? onError = null)
+    {
+        if (CodecCache.TryGetValue(adapterIndex, out IReadOnlyList<VideoCodecCapability>? cached))
+            return cached;
+        return Task.Run(() => GetOrQueryCodecsAsync(adapterIndex, onError)).GetAwaiter().GetResult();
+    }
     private readonly NamedPipeServerStream _pipe;
     private readonly CancellationTokenSource _cancel = new();
     private readonly SemaphoreSlim _logGate = new(1, 1);
@@ -38,8 +97,10 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
     public double FirstFrameSeconds => Volatile.Read(ref _firstFrameSeconds);
 
     public NativeCaptureBridge(CaptureMonitor monitor, MonitorRecordingProfile profile, long epoch, string log,
-        Action<string>? diagnosticWarning = null, Func<IReadOnlyList<CaptureMonitor>>? readMonitors = null)
+        Action<string>? diagnosticWarning = null, Func<IReadOnlyList<CaptureMonitor>>? readMonitors = null, string videoCodec = "h264")
     {
+        if (videoCodec is not ("h264" or "hevc" or "av1"))
+            throw new ArgumentException(Localization.Text("Message.InvalidVideoCodec"), nameof(videoCodec));
         _diagnosticWarning = diagnosticWarning;
         _monitor = monitor;
         readMonitors ??= MonitorCatalog.Read;
@@ -51,7 +112,7 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
             try
             {
                 await _pipe.WaitForConnectionAsync(_cancel.Token);
-                (int width, int height) = profile.OutputSize(monitor.Width, monitor.Height);
+                (int width, int height) = profile.OutputSize(monitor.Width, monitor.Height, videoCodec);
                 CaptureMonitor current = monitor;
                 Stopwatch? outage = null;
                 int restarts = 0;
@@ -82,15 +143,16 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
                         { await WriteLogAsync(log, "monitor-discovery-error: " + error.Message); continue; }
                     }
                     long launched = Stopwatch.GetTimestamp();
-                    using Process process = CaptureProcesses.Start(System.IO.Path.Combine(AppContext.BaseDirectory, "capture", "Rewind.CaptureWorker.exe"),
-                        [current.AdapterIndex.ToString(), current.OutputIndex.ToString(), profile.Fps.ToString(), width.ToString(), height.ToString(),
-                        Environment.ProcessId.ToString(), epoch.ToString(CultureInfo.InvariantCulture)]);
+                    using Process process = CaptureProcesses.Start(AppVersion.WorkerPath,
+                        [current.AdapterIndex.ToString(CultureInfo.InvariantCulture), current.OutputIndex.ToString(CultureInfo.InvariantCulture),
+                        profile.Fps.ToString(CultureInfo.InvariantCulture), width.ToString(CultureInfo.InvariantCulture), height.ToString(CultureInfo.InvariantCulture),
+                        Environment.ProcessId.ToString(CultureInfo.InvariantCulture), epoch.ToString(CultureInfo.InvariantCulture), videoCodec]);
                     lock (_gate)
                     {
                         _process = process;
                         if (_stopping) TryCloseInput(process);
                     }
-                    await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "worker-started", utc = DateTimeOffset.UtcNow, pid = process.Id, epochQpc100ns = epoch }));
+                    await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "worker-started", utc = DateTimeOffset.UtcNow, pid = process.Id, epochQpc100ns = epoch, codec = videoCodec }));
                     Task errors = ReadErrorsAsync(process, log);
                     try
                     {

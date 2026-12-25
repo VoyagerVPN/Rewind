@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
-// Небольшой транспорт только для уже сжатого H.264: PAT/PMT, PES с PTS и PCR.
+// Небольшой транспорт для уже сжатого H.264/HEVC: PAT/PMT, PES с PTS и PCR.
 // Временные метки идут от общего QPC; исходные пиксели через pipe не передаются.
 class TransportStream {
     HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -52,9 +52,14 @@ class TransportStream {
     }
 
 public:
-    TransportStream() {
+    static constexpr unsigned char streamTypeH264 = 0x1b;
+    static constexpr unsigned char streamTypeHevc = 0x24;
+
+    explicit TransportStream(unsigned char streamType = streamTypeH264) {
+        if (streamType != streamTypeH264 && streamType != streamTypeHevc)
+            throw std::invalid_argument("Unsupported MPEG-TS video stream type; AV1 requires fMP4 transport");
         static constexpr unsigned char patSection[] = { 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe0, 0x20 };
-        static constexpr unsigned char pmtSection[] = { 2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 0, 0xf0, 0, 0x1b, 0xe1, 0, 0xf0, 0 };
+        const unsigned char pmtSection[] = { 2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 0, 0xf0, 0, streamType, 0xe1, 0, 0xf0, 0 };
         patPacket = buildTable(0, patSection, sizeof(patSection));
         pmtPacket = buildTable(0x20, pmtSection, sizeof(pmtSection));
     }

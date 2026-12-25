@@ -37,6 +37,7 @@ public sealed partial class DesktopReplaySession : IAsyncDisposable
     private readonly Process _capture;
     private readonly SystemAudioPipe? _audio;
     private readonly NativeCaptureBridge[] _native;
+    private readonly string _videoCodec;
     private readonly long _epoch;
     private sealed class Track(CaptureSettings settings, CaptureMonitor monitor, MonitorRecordingProfile profile, string root)
     {
@@ -73,11 +74,12 @@ public sealed partial class DesktopReplaySession : IAsyncDisposable
     private long _lastAudioMetricEvents = -1;
     private string? _audioMetricsError;
 
-    private DesktopReplaySession(CaptureSettings settings, IReadOnlyList<CaptureMonitor> monitors, uint? applicationProcessId,
+    private DesktopReplaySession(CaptureSettings settings, IReadOnlyList<CaptureMonitor> monitors, string videoCodec, uint? applicationProcessId,
         Action<string>? diagnosticWarning, Func<IReadOnlyList<CaptureMonitor>>? readMonitors)
     {
         string ffmpeg = CaptureProcesses.Ffmpeg;
         _settings = settings;
+        _videoCodec = videoCodec;
         string bufferRoot = Path.Combine(Path.GetFullPath(settings.StorageRoot), "Buffer");
         string id = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8];
         _sessionRoot = Path.Combine(bufferRoot, id);
@@ -103,7 +105,7 @@ public sealed partial class DesktopReplaySession : IAsyncDisposable
             {
                 Track track = _tracks[index];
                 bridges.Add(new NativeCaptureBridge(track.Monitor, track.Profile, epoch,
-                    Path.Combine(_sessionRoot, $"native-{index}.log"), diagnosticWarning, readMonitors));
+                    Path.Combine(_sessionRoot, $"native-{index}.log"), diagnosticWarning, readMonitors, _videoCodec));
             }
             _audio = audio;
             _native = bridges.ToArray();
@@ -245,7 +247,13 @@ public sealed partial class DesktopReplaySession : IAsyncDisposable
             ?? throw new ArgumentException(Localization.Text("Message.MonitorUnavailable") + profile.DeviceName)).ToArray();
         if (selected.Select(monitor => monitor.AdapterIndex).Distinct().Count() != 1)
             throw new ArgumentException(Localization.Text("Message.CurrentlyOnlyMonitorsConnectedToTheSameGraphicsCardAreSupported"));
-        return new DesktopReplaySession(settings, selected, applicationProcessId, diagnosticWarning, readMonitors);
+        if (settings.VideoCodec == "av1")
+            throw new NotSupportedException(Localization.Text("Message.VideoCodecAv1LegacyTransport"));
+        bool hevcSupported = settings.VideoCodec == "auto" &&
+            NativeCaptureBridge.GetOrQueryCodecs(selected[0].AdapterIndex)
+                .Any(codec => string.Equals(codec.Codec, "hevc", StringComparison.OrdinalIgnoreCase) && codec.Supported);
+        string resolvedCodec = CaptureSettings.ResolveVideoCodec(settings.VideoCodec, hevcSupported);
+        return new DesktopReplaySession(settings, selected, resolvedCodec, applicationProcessId, diagnosticWarning, readMonitors);
     }
 
     public AudioSourceStatus[] AudioStatus => _audio?.Status ?? [];
@@ -426,7 +434,7 @@ public sealed partial class DesktopReplaySession : IAsyncDisposable
             string? nameReservation = null;
             double start = lease.Segments[0].Start.TotalSeconds;
             double leading = end - duration - start;
-            (int width, int height) = track.Profile.OutputSize(track.Monitor.Width, track.Monitor.Height);
+            (int width, int height) = track.Profile.OutputSize(track.Monitor.Width, track.Monitor.Height, _videoCodec);
             var metadata = new SavedReplay("", "", 0, width, height, track.Profile.Fps, end, duration, leading, 0,
                 _settings.CaptureSystemAudio, _audio?.Sources ?? [], track.Profile.DeviceName, eventId,
                 ApplicationName: application, SessionId: sessionId, SessionStartedUtc: sessionStartedUtc?.ToUniversalTime(), SavedAtUtc: requestedAt.ToUniversalTime());

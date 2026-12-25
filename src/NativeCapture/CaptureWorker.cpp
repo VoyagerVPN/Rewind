@@ -85,7 +85,40 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         try { return videoConvertCheck(); }
         catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
     }
-    if (argc != 8) {
+    if (argc == 3 && std::wstring(args[1]) == L"--query-codecs") {
+        int adapterIndex = -1;
+        const bool ok = parseIntArg(args[2], adapterIndex);
+        LocalFree(args);
+        if (!ok || adapterIndex < 0) {
+            std::fprintf(stderr, "capture-error: Invalid adapter index\n");
+            return 2;
+        }
+        try {
+            ComPtr<IDXGIFactory1> factory;
+            dx(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+            ComPtr<IDXGIAdapter1> adapter;
+            dx(factory->EnumAdapters1((UINT)adapterIndex, &adapter));
+            ComPtr<ID3D11Device> device;
+            ComPtr<ID3D11DeviceContext> context;
+            dx(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, &context));
+            const auto codecs = Encoder::queryCodecs(device.Get());
+            std::fprintf(stdout, "{\"adapterIndex\":%d,\"codecs\":[", adapterIndex);
+            for (size_t i = 0; i < codecs.size(); i++) {
+                const auto& c = codecs[i];
+                if (i > 0) std::fputc(',', stdout);
+                std::fprintf(stdout,
+                    "{\"codec\":\"%s\",\"supported\":%s,\"minWidth\":%u,\"minHeight\":%u,\"maxWidth\":%u,\"maxHeight\":%u}",
+                    videoCodecName(c.codec), c.supported ? "true" : "false", c.minWidth, c.minHeight, c.maxWidth, c.maxHeight);
+            }
+            std::fprintf(stdout, "]}\n");
+            std::fflush(stdout);
+            return 0;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "capture-error: %s\n", error.what());
+            return 1;
+        }
+    }
+    if (argc != 8 && argc != 9) {
         LocalFree(args);
         return 2;
     }
@@ -93,17 +126,31 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int adapterIndex = -1, outputIndex = -1, fps = 0, width = 0, height = 0;
     DWORD parentId = 0;
     long long epoch = 0;
+    VideoCodec codec = VideoCodec::H264;
     const bool parsed = parseIntArg(args[1], adapterIndex) && parseIntArg(args[2], outputIndex) &&
         parseIntArg(args[3], fps) && parseIntArg(args[4], width) && parseIntArg(args[5], height) &&
         parseDwordArg(args[6], parentId) && parseInt64Arg(args[7], epoch);
+    const bool codecParsed = (argc == 8) || parseVideoCodec(args[8], codec);
     LocalFree(args);
     if (!parsed || adapterIndex < 0 || outputIndex < 0 || (fps != 30 && fps != 60 && fps != 120) ||
         width < 2 || height < 2 || (width % 2) != 0 || (height % 2) != 0 || epoch <= 0) {
         std::fprintf(stderr, "capture-error: Invalid capture arguments\n");
         return 2;
     }
-    if (width > 4096 || height > 4096) {
+    if (!codecParsed) {
+        std::fprintf(stderr, "capture-error: Invalid video codec\n");
+        return 2;
+    }
+    if (codec == VideoCodec::Av1) {
+        std::fprintf(stderr, "capture-error: AV1 requires fMP4 transport and is not supported over legacy MPEG-TS\n");
+        return 2;
+    }
+    if (codec == VideoCodec::H264 && (width > 4096 || height > 4096)) {
         std::fprintf(stderr, "capture-error: Capture resolution %dx%d exceeds H.264 maximum 4096x4096\n", width, height);
+        return 2;
+    }
+    if (width > 8192 || height > 8192) {
+        std::fprintf(stderr, "capture-error: Capture resolution %dx%d exceeds %s maximum 8192x8192\n", width, height, videoCodecDisplayName(codec));
         return 2;
     }
 
@@ -176,11 +223,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         dx(adapter->EnumOutputs((UINT)outputIndex, &output));
 
         std::atomic<bool> publishing = false;
-        TransportStream transport;
+        TransportStream transport(codec == VideoCodec::Hevc ? TransportStream::streamTypeHevc : TransportStream::streamTypeH264);
         Encoder encoder(device.Get(), (UINT)width, (UINT)height, fps, frequency,
             [&](const unsigned char* bytes, size_t size, uint64_t pts, bool key, const std::atomic<bool>& cancelled) {
                 if (publishing) transport.frame(bytes, size, pts, key, &cancelled);
-            }, nv12, epoch);
+            }, nv12, epoch, {}, codec);
         CaptureCanvas canvas(device.Get(), context.Get(), output.Get(), (UINT)width, (UINT)height, frequency, stopping, nv12, fps);
         timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!timer) throw std::runtime_error("Capture timer failed");
@@ -209,8 +256,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         double maxLagMs = 0.0;
 
         if (initial) {
-            std::fprintf(stderr, "{\"capture\":\"started\",\"seconds\":%.9f,\"firstFrame\":%llu,\"fps\":%d,\"mmcss\":%s}\n",
-                (frameIndex * 10000000ULL / (uint64_t)fps) / 10000000.0, (unsigned long long)frameIndex, fps, scheduling ? "true" : "false");
+            std::fprintf(stderr, "{\"capture\":\"started\",\"seconds\":%.9f,\"firstFrame\":%llu,\"fps\":%d,\"codec\":\"%s\",\"mmcss\":%s}\n",
+                (frameIndex * 10000000ULL / (uint64_t)fps) / 10000000.0, (unsigned long long)frameIndex, fps, videoCodecName(codec), scheduling ? "true" : "false");
         }
 
         while (!stopping && (!parent || WaitForSingleObject(parent, 0) != WAIT_OBJECT_0)) {
