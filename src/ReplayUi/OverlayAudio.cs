@@ -6,23 +6,57 @@ namespace Rewind.Preview;
 public partial class OverlayWindow
 {
     private DateTime _lastOutputRefresh;
-    private void RefreshAudioDevices(bool force = false)
+    private int _microphoneRefreshVersion;
+    private bool _outputRefreshInFlight;
+    private string? _cachedDefaultOutput;
+    private bool _defaultOutputFailed;
+
+    private void SeedInitialMicrophoneChoice()
+    {
+        string? initialId = _captureSettings?.MicrophoneDeviceId;
+        var initial = new AudioDeviceChoice(initialId, Localization.Text("Message.WindowsDefaultAutomatic"));
+        MicrophonePicker.ItemsSource = new[] { initial };
+        MicrophonePicker.SelectedItem = initial;
+    }
+
+    private void RefreshAudioDevices(bool force = false) => _ = RefreshAudioDevicesAsync(force);
+
+    private async Task RefreshAudioDevicesAsync(bool force = false)
     {
         if (_capture is not null && !force) return;
-        string? selected = MicrophonePicker.SelectedItem is AudioDeviceChoice choice ? choice.Id : _captureSettings?.MicrophoneDeviceId;
+        int version = ++_microphoneRefreshVersion;
         try
         {
-            AudioDeviceChoice[] devices = AudioDeviceCatalog.Microphones();
-            MicrophonePicker.ItemsSource = devices;
-            MicrophonePicker.SelectedItem = devices.FirstOrDefault(device => device.Id == selected);
-            if (MicrophonePicker.SelectedItem is null)
+            AudioDeviceChoice[] devices = await Task.Run(AudioDeviceCatalog.Microphones);
+            await Dispatcher.InvokeAsync(() =>
             {
-                var missing = new AudioDeviceChoice(selected, Localization.Text("Message.TheSelectedMicrophoneIsUnavailableReconnectTheDevice"));
-                MicrophonePicker.ItemsSource = devices.Append(missing).ToArray();
-                MicrophonePicker.SelectedItem = missing;
-            }
+                if (_closing || version != _microphoneRefreshVersion) return;
+                if (_capture is not null && !force) return;
+                string? selected = MicrophonePicker.SelectedItem is AudioDeviceChoice choice ? choice.Id : _captureSettings?.MicrophoneDeviceId;
+                bool previousReady = _captureUiReady;
+                _captureUiReady = false;
+                try
+                {
+                    MicrophonePicker.ItemsSource = devices;
+                    MicrophonePicker.SelectedItem = devices.FirstOrDefault(device => device.Id == selected);
+                    if (MicrophonePicker.SelectedItem is null)
+                    {
+                        var missing = new AudioDeviceChoice(selected, Localization.Text("Message.TheSelectedMicrophoneIsUnavailableReconnectTheDevice"));
+                        MicrophonePicker.ItemsSource = devices.Append(missing).ToArray();
+                        MicrophonePicker.SelectedItem = missing;
+                    }
+                }
+                finally { _captureUiReady = previousReady; }
+            });
         }
-        catch (Exception error) { SettingsMessageText.Text = Localization.Text("Message.CouldNotGetAudioDevices") + error.Message; }
+        catch (Exception error)
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (!_closing && version == _microphoneRefreshVersion)
+                    SettingsMessageText.Text = Localization.Text("Message.CouldNotGetAudioDevices") + error.Message;
+            });
+        }
     }
 
     private void OnRefreshAudio(object sender, RoutedEventArgs args) => RefreshAudioDevices();
@@ -33,14 +67,54 @@ public partial class OverlayWindow
         catch (Exception error) { SettingsMessageText.Text = error.Message; }
     }
 
+    private void RefreshDefaultOutputTooltip()
+    {
+        if (_cachedDefaultOutput is string name)
+            WindowsSoundButton.ToolTip = Localization.Format("Format.WindowsAudioOutput", name);
+        else if (_defaultOutputFailed)
+            WindowsSoundButton.ToolTip = Localization.Text("Format.WindowsAudioUnavailable");
+        else
+            WindowsSoundButton.ToolTip = Localization.Text("Ui.WindowsSoundSettings");
+    }
+
+    private async Task RefreshDefaultOutputAsync()
+    {
+        if (_outputRefreshInFlight || _closing) return;
+        _outputRefreshInFlight = true;
+        _lastOutputRefresh = DateTime.UtcNow;
+        try
+        {
+            string name = await Task.Run(AudioDeviceCatalog.DefaultOutput);
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (_closing) return;
+                _cachedDefaultOutput = name;
+                _defaultOutputFailed = false;
+                RefreshDefaultOutputTooltip();
+            });
+        }
+        catch (Exception)
+        {
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (_closing) return;
+                _cachedDefaultOutput = null;
+                _defaultOutputFailed = true;
+                RefreshDefaultOutputTooltip();
+            });
+        }
+        finally
+        {
+            await Dispatcher.InvokeAsync(() => _outputRefreshInFlight = false);
+        }
+    }
+
     private void UpdateAudioStatus()
     {
-        if ((DateTime.UtcNow - _lastOutputRefresh).TotalSeconds >= 2)
-        {
-            try { WindowsSoundButton.ToolTip = Localization.Format("Format.WindowsAudioOutput", AudioDeviceCatalog.DefaultOutput()); }
-            catch (Exception) { WindowsSoundButton.ToolTip = Localization.Text("Format.WindowsAudioUnavailable"); }
-            _lastOutputRefresh = DateTime.UtcNow;
-        }
+        RefreshDefaultOutputTooltip();
+        if (IsVisible && SettingsView.Visibility == Visibility.Visible && AudioSettings.Visibility == Visibility.Visible &&
+            (DateTime.UtcNow - _lastOutputRefresh).TotalSeconds >= 2)
+            _ = RefreshDefaultOutputAsync();
         bool recording = _capture?.Status is { Running: true, Recovering: false };
         AudioSourceStatus[] sources = recording ? _capture!.AudioStatus : _audioPreview?.Status ?? [];
         string[] names = ["system", "discord", "microphone"];

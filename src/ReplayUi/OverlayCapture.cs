@@ -1,13 +1,12 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace Rewind.Preview;
@@ -28,6 +27,12 @@ public partial class OverlayWindow
     private bool _recordingInterrupted, _captureBlinkActive, _captureBlinkLit;
     private int? _saveSecondsOverride;
     private Func<string>? _captureMessageProvider;
+    private int _savedReplaysVersion;
+    private CancellationTokenSource? _identifyMonitorsCancellation;
+    private bool _resumeRecordingAfterSleep;
+    private bool _powerResuming;
+    private Task _powerSuspendTask = Task.CompletedTask;
+    private CancellationTokenSource? _powerResumeCancellation;
 
     private void SetCaptureMessage(Func<string>? text)
     {
@@ -52,6 +57,7 @@ public partial class OverlayWindow
         if (_captureSettings is not null)
             foreach (MonitorRecordingProfile profile in _captureSettings.ResolveMonitorProfiles()) _monitorProfiles[ProfileKey(profile)] = profile;
         RefreshMonitors();
+        SeedInitialMicrophoneChoice();
         RefreshAudioDevices();
         if (_captureSettings is CaptureSettings settings)
         {
@@ -61,7 +67,7 @@ public partial class OverlayWindow
             MicrophoneEnabled.IsChecked = settings.CaptureMicrophone;
             DiscordAudioEnabled.IsChecked = settings.SeparateDiscord;
             StorageInput.Text = settings.StorageRoot;
-            LoadSavedReplays(settings.StorageRoot);
+            _ = LoadSavedReplaysAsync(settings.StorageRoot);
         }
         IntervalTimeline.SetModel(_intervals);
         FilenameFormatInput.Text = _captureSettings?.FileNameFormat ?? ReplayFileName.DefaultFormat;
@@ -74,20 +80,44 @@ public partial class OverlayWindow
         _captureUiReady = true;
         UpdateIntervalLabels();
         RenderClipCards();
-        _captureTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Background, (_, _) => UpdateCaptureStatus(advanceBlink: true), Dispatcher);
+        _captureTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(500), DispatcherPriority.Background, (_, _) => UpdateCaptureStatus(advanceBlink: true, fromTimer: true), Dispatcher);
         UpdateCaptureStatus();
     }
 
-    private void RefreshMonitors()
+    private void RefreshMonitors(bool force = false)
     {
-        if (_capture is not null) return;
+        if (_capture is not null && !force) return;
         try
         {
             _monitors = MonitorCatalog.Read();
             RefreshMonitorProfiles();
-            RenderMonitorLayout();
+            if (_capture is null || IsVisible) RenderMonitorLayout();
         }
-        catch (Exception error) { SettingsMessageText.Text = Localization.Text("Message.CouldNotGetMonitors") + error.Message; }
+        catch (Exception error)
+        {
+            if (_capture is null) SettingsMessageText.Text = Localization.Text("Message.CouldNotGetMonitors") + error.Message;
+            else _telemetry.Event("monitor-refresh-error", new { error.Message });
+        }
+    }
+
+    private CaptureMonitor? ResolveMonitorByHandle(nint monitorHandle)
+    {
+        if (monitorHandle == 0) return null;
+        CaptureMonitor? match = _monitors.FirstOrDefault(candidate => candidate.Handle == monitorHandle);
+        if (match is not null) return match;
+
+        string? deviceName = null;
+        var info = new Native.MonitorInfoEx { Size = Marshal.SizeOf<Native.MonitorInfoEx>() };
+        if (Native.GetMonitorInfoEx(monitorHandle, ref info) && !string.IsNullOrWhiteSpace(info.DeviceName))
+        {
+            deviceName = info.DeviceName;
+            match = _monitors.FirstOrDefault(candidate => string.Equals(candidate.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase));
+            if (match is not null) return match;
+        }
+
+        IReadOnlyList<CaptureMonitor> fresh = MonitorCatalog.Read();
+        return fresh.FirstOrDefault(candidate => candidate.Handle == monitorHandle)
+            ?? (deviceName is null ? null : fresh.FirstOrDefault(candidate => string.Equals(candidate.DeviceName, deviceName, StringComparison.OrdinalIgnoreCase)));
     }
 
     private void RenderMonitorLayout()
@@ -145,36 +175,64 @@ public partial class OverlayWindow
         SettingsView.Visibility = opening ? Visibility.Visible : Visibility.Collapsed;
         SettingsLabel.Text = opening ? Localization.Text("Message.Back") : Localization.Text("Ui.Settings");
         SettingsGlyph.Symbol = opening ? Wpf.Ui.Controls.SymbolRegular.ArrowLeft24 : Wpf.Ui.Controls.SymbolRegular.Settings24;
-        if (opening) { RefreshMonitors(); RefreshAudioDevices(); }
-        else RenderClipCards();
+        if (opening) { RefreshMonitors(); RefreshAudioDevices(); RefreshAutostartPresentation(); }
+        else { CancelAllHotkeyCaptures(); RenderClipCards(); }
     }
 
     private void OnRefreshMonitors(object sender, RoutedEventArgs args) => RefreshMonitors();
 
     private async void OnIdentifyMonitors(object sender, RoutedEventArgs args)
     {
+        _identifyMonitorsCancellation?.Cancel();
+        using var cancellation = new CancellationTokenSource();
+        _identifyMonitorsCancellation = cancellation;
         var labels = new List<Window>();
         try
         {
-            foreach (CaptureMonitor monitor in MonitorCatalog.Read())
+            IReadOnlyList<CaptureMonitor> monitors = await Task.Run(MonitorCatalog.Read, cancellation.Token);
+            if (_closing || cancellation.IsCancellationRequested) return;
+            foreach (CaptureMonitor monitor in monitors)
             {
+                double scale = Math.Max(100, monitor.ScalePercent) / 100.0;
+                int physicalWidth = (int)Math.Round(160 * scale);
+                int physicalHeight = (int)Math.Round(120 * scale);
                 var label = new Window
                 {
                     WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false,
-                    ShowActivated = false, Topmost = true, Width = 160, Height = 120,
+                    ShowActivated = false, Focusable = false, Topmost = true, Width = 160, Height = 120,
                     Background = new SolidColorBrush(Color.FromRgb(36, 36, 40)),
                     Content = new TextBlock { Text = monitor.DeviceName.Replace("\\\\.\\DISPLAY", ""), FontSize = 64,
                         Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
                 };
                 labels.Add(label);
-                label.SourceInitialized += (_, _) => Native.SetWindowPos(new WindowInteropHelper(label).Handle, -1,
-                    monitor.Left + (monitor.Width - 160) / 2, monitor.Top + (monitor.Height - 120) / 2, 160, 120, 0x0014);
+                label.SourceInitialized += (_, _) =>
+                {
+                    nint handle = new WindowInteropHelper(label).Handle;
+                    if (handle == 0 || !Native.IsWindow(handle)) return;
+                    long style = Native.GetWindowLongPtr(handle, -20).ToInt64();
+                    // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
+                    Native.SetWindowLongPtr(handle, -20, (nint)(style | 0x08000000L | 0x00000080L | 0x00000020L));
+                    // SWP_NOACTIVATE | SWP_FRAMECHANGED (без SWP_NOZORDER, чтобы HWND_TOPMOST применился).
+                    Native.SetWindowPos(handle, new nint(-1),
+                        monitor.Left + (monitor.Width - physicalWidth) / 2,
+                        monitor.Top + (monitor.Height - physicalHeight) / 2,
+                        physicalWidth, physicalHeight, 0x0010 | 0x0020);
+                };
                 label.Show();
             }
-            await Task.Delay(2500);
+            await Task.Delay(2500, cancellation.Token);
         }
-        catch (Exception error) { SettingsMessageText.Text = error.Message; }
-        finally { foreach (Window label in labels) label.Close(); }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested || _closing) { }
+        catch (Exception error) { if (!_closing) SettingsMessageText.Text = error.Message; }
+        finally
+        {
+            foreach (Window label in labels)
+            {
+                try { label.Close(); }
+                catch (InvalidOperationException) { }
+            }
+            if (ReferenceEquals(_identifyMonitorsCancellation, cancellation)) _identifyMonitorsCancellation = null;
+        }
     }
 
     private void OnWindowsDisplay(object sender, RoutedEventArgs args)
@@ -222,11 +280,17 @@ public partial class OverlayWindow
         catch (ArgumentException error) { SettingsMessageText.Text = error.Message; }
     }
 
-    private async void OnCaptureToggle(object sender, RoutedEventArgs args) => await ToggleCaptureAsync();
+    private async void OnCaptureToggle(object sender, RoutedEventArgs args)
+    {
+        try { await ToggleCaptureAsync(); }
+        catch (Exception error) { _telemetry.Event("capture-toggle-error", new { error.Message }); }
+    }
 
     public async Task ToggleCaptureAsync()
     {
         if (_captureBusy) return;
+        _resumeRecordingAfterSleep = false;
+        _powerResumeCancellation?.Cancel();
         _captureBusy = true;
         CaptureToggle.IsEnabled = false;
         SetCaptureMessage(null);
@@ -249,7 +313,8 @@ public partial class OverlayWindow
                 if (_captureFailure is not null) RefreshMonitors();
                 CaptureSettings settings = ReadCaptureSettings();
                 if (!settings.CaptureVideo) throw new InvalidOperationException(Localization.Text("Message.ScreenRecordingIsDisabledInSettings"));
-                IReadOnlyList<CaptureMonitor> monitors = MonitorCatalog.Read();
+                IReadOnlyList<CaptureMonitor> monitors = await Task.Run(MonitorCatalog.Read);
+                _monitors = monitors;
                 _settingsFile.Save(settings);
                 _captureSettings = settings;
                 try { await _playerAudioOutput.WarmAsync().WaitAsync(TimeSpan.FromSeconds(2)); }
@@ -271,8 +336,150 @@ public partial class OverlayWindow
         finally { _captureBusy = false; CaptureToggle.IsEnabled = true; UpdateCaptureStatus(); }
     }
 
-    private async void OnSaveReplay(object sender, RoutedEventArgs args) => await SaveReplayAsync(_saveSecondsOverride);
-    private async void OnSaveAllScreens(object sender, RoutedEventArgs args) => await SaveReplayAsync(_saveSecondsOverride, allScreens: true);
+    private void OnPowerSuspend()
+    {
+        if (_closing) return;
+        _powerResumeCancellation?.Cancel();
+        _powerSuspendTask = HandlePowerSuspendAsync();
+    }
+
+    private async Task HandlePowerSuspendAsync()
+    {
+        if (_closing) return;
+        if (_capture is null && !_resumeRecordingAfterSleep) return;
+        _resumeRecordingAfterSleep = true;
+        try
+        {
+            while (_captureBusy && !_closing) await Task.Delay(50);
+            if (_closing || _capture is not DesktopReplaySession session) return;
+            _captureBusy = true;
+            CaptureToggle.IsEnabled = false;
+            try
+            {
+                CancelReplayDurationSelection();
+                await StopAudioMonitoringAsync();
+                _capture = null;
+                await session.StopAsync();
+                await session.DisposeAsync();
+                _captureStartNoticePending = false;
+                _telemetry.Event("power-suspend-paused", new { });
+            }
+            finally
+            {
+                _captureBusy = false;
+                if (!_closing) UpdateCaptureStatus();
+            }
+        }
+        catch (Exception error)
+        {
+            _telemetry.Event("power-suspend-error", new { error.Message });
+        }
+    }
+
+    private void OnPowerResume()
+    {
+        if (_closing || !_resumeRecordingAfterSleep || _powerResuming) return;
+        _ = HandlePowerResumeAsync();
+    }
+
+    private async Task HandlePowerResumeAsync()
+    {
+        if (_powerResuming || _closing) return;
+        _powerResuming = true;
+        _powerResumeCancellation?.Cancel();
+        using var cancellation = new CancellationTokenSource();
+        _powerResumeCancellation = cancellation;
+        try
+        {
+            await _powerSuspendTask;
+            if (_closing || !_resumeRecordingAfterSleep || _capture is not null) return;
+            // Даём Windows и драйверу GPU короткую паузу после пробуждения на восстановление выходов.
+            await Task.Delay(1500, cancellation.Token);
+            if (_closing || !_resumeRecordingAfterSleep || _capture is not null) return;
+
+            Exception? lastError = null;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (_closing || !_resumeRecordingAfterSleep || _capture is not null) return;
+                if (attempt > 0) await Task.Delay(2000, cancellation.Token);
+                while (_captureBusy && !_closing) await Task.Delay(50, cancellation.Token);
+                if (_closing || !_resumeRecordingAfterSleep || _capture is not null) return;
+
+                _captureBusy = true;
+                CaptureToggle.IsEnabled = false;
+                try
+                {
+                    await StopAudioMonitoringAsync();
+                    IReadOnlyList<CaptureMonitor> monitors = await Task.Run(MonitorCatalog.Read, cancellation.Token);
+                    _monitors = monitors;
+                    RefreshMonitorProfiles();
+                    if (IsVisible) RenderMonitorLayout();
+                    CaptureSettings settings = _captureSettings ?? ReadCaptureSettings();
+                    if (!settings.CaptureVideo) { _resumeRecordingAfterSleep = false; return; }
+                    _capture = await Task.Run(() => DesktopReplaySession.Start(settings, monitors,
+                        diagnosticWarning: warning => _telemetry.Event("capture-log-unavailable", new { warning })), cancellation.Token);
+                    _resumeRecordingAfterSleep = false;
+                    // Тихое восстановление после сна: уведомляем только при ошибке.
+                    _captureStartNoticePending = false;
+                    _captureFailureNotified = false;
+                    _captureFailure = null;
+                    _recordingInterrupted = false;
+                    _telemetry.Event("power-resume-restarted", new { attempt });
+                    SetCaptureMessage(null);
+                    return;
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested || _closing)
+                {
+                    return;
+                }
+                catch (Exception error)
+                {
+                    lastError = error;
+                    _telemetry.Event("power-resume-attempt-error", new { attempt, error.Message });
+                }
+                finally
+                {
+                    _captureBusy = false;
+                    if (!_closing)
+                    {
+                        CaptureToggle.IsEnabled = true;
+                        UpdateCaptureStatus();
+                    }
+                }
+            }
+
+            if (lastError is not null && !_closing && _resumeRecordingAfterSleep)
+            {
+                _resumeRecordingAfterSleep = false;
+                SetCaptureMessage(() => lastError.Message);
+                ShowLocalizedActionToast("capture", "Message.CouldNotResumeRecordingAfterSleep", () => lastError.Message,
+                    Wpf.Ui.Controls.SymbolRegular.ErrorCircle24, error: true);
+                _telemetry.Event("power-resume-error", new { lastError.Message });
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested || _closing) { }
+        catch (Exception error)
+        {
+            _telemetry.Event("power-resume-error", new { error.Message });
+        }
+        finally
+        {
+            _powerResuming = false;
+            if (ReferenceEquals(_powerResumeCancellation, cancellation)) _powerResumeCancellation = null;
+        }
+    }
+
+    private async void OnSaveReplay(object sender, RoutedEventArgs args)
+    {
+        try { await SaveReplayAsync(_saveSecondsOverride); }
+        catch (Exception error) { _telemetry.Event("save-click-error", new { error.Message }); }
+    }
+
+    private async void OnSaveAllScreens(object sender, RoutedEventArgs args)
+    {
+        try { await SaveReplayAsync(_saveSecondsOverride, allScreens: true); }
+        catch (Exception error) { _telemetry.Event("save-all-click-error", new { error.Message }); }
+    }
 
     public void SelectReplayDuration(int seconds)
     {
@@ -317,17 +524,19 @@ public partial class OverlayWindow
             SetCaptureMessage(() => Localization.Text("Message.SavingReplay"));
             if (!allScreens && selected is null)
             {
-                if (!Native.GetCursorPos(out Native.Point cursor)) throw new Win32Exception();
-                CaptureMonitor? monitor = _monitors.FirstOrDefault(monitor => cursor.X >= monitor.Left && cursor.X < monitor.Left + monitor.Width && cursor.Y >= monitor.Top && cursor.Y < monitor.Top + monitor.Height);
+                if (!Native.GetCursorPos(out Native.Point cursor)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                nint cursorMonitor = Native.MonitorFromPoint(cursor, 2);
+                CaptureMonitor? monitor = ResolveMonitorByHandle(cursorMonitor);
                 if (monitor is null) throw new InvalidOperationException(Localization.Text("Message.CouldNotIdentifyTheScreenUnderThePointer"));
                 selected = [monitor.DeviceName];
             }
             nint foreground = foregroundWindow ?? Native.GetForegroundWindow();
-            if (foreground == new System.Windows.Interop.WindowInteropHelper(this).Handle) foreground = _previousForeground;
-            long contextStamp = Stopwatch.GetTimestamp();
-            ApplicationCaptureContext application = CaptureApplication.Read(foreground);
-            double contextMs = Stopwatch.GetElapsedTime(contextStamp).TotalMilliseconds;
+            if (foreground == new WindowInteropHelper(this).Handle) foreground = _previousForeground;
             ShowLocalizedActionToast(noticeKey, "Message.SavingReplay", () => Localization.Text("Message.PreparingVideo"), Wpf.Ui.Controls.SymbolRegular.Save24, persistent: true);
+            long contextStamp = Stopwatch.GetTimestamp();
+            ApplicationCaptureContext application = await Task.Run(() => CaptureApplication.Read(foreground));
+            double contextMs = Stopwatch.GetElapsedTime(contextStamp).TotalMilliseconds;
+            if (_capture is null) throw new InvalidOperationException(Localization.Text("Message.RecordingIsCurrentlyOff"));
             long requestStamp = Stopwatch.GetTimestamp();
             Task<SavedReplay[]> saving = _capture.SaveScreensAsync(seconds, selected, application.Name, application.SessionId, application.SessionStartedUtc, endTimestamp);
             _telemetry.Event("save-request-stages", new { contextMs, requestMs = Stopwatch.GetElapsedTime(requestStamp).TotalMilliseconds });
@@ -344,10 +553,10 @@ public partial class OverlayWindow
             {
                 Clip clip = ClipFromReplay(saved);
                 _clips.Insert(0, clip);
-                _libraryIndex.ReadSnapshot(CatalogRoots(), [clip]);
-                _ = RefreshCatalogAsync();
                 if (_clips.Count > 20) _clips.RemoveRange(20, _clips.Count - 20);
-                RenderClipCards();
+                if (_libraryReady) ApplyCatalogSnapshot();
+                else RenderClipCards();
+                _ = RefreshCatalogAsync();
                 SetCaptureMessage(() => Localization.Format("Format.SavedSummary", ReplayIntervals.Format((int)saved.Duration), savedScreens.Sum(screen => screen.Bytes) / 1048576.0));
             }
             catch (Exception libraryError)
@@ -371,7 +580,7 @@ public partial class OverlayWindow
             recordingMonitors = _captureSettings?.ResolveMonitorProfiles().Where(profile => profile.Enabled).Select(profile => profile.DeviceName).ToArray() });
     }
 
-    private void UpdateCaptureStatus(bool advanceBlink = false)
+    private void UpdateCaptureStatus(bool advanceBlink = false, bool fromTimer = false)
     {
         using var timing = _telemetry.Measure("capture-status");
         ReplayStatus? status = _capture?.Status;
@@ -380,6 +589,18 @@ public partial class OverlayWindow
         bool audioWarning = running && _capture!.AudioStatus.Any(source => source.Warning is not null);
         bool full = running && status!.AvailableSeconds >= (_captureSettings?.HistorySeconds ?? 120) - 0.1;
         Color color = running ? (full && !audioWarning ? Color.FromRgb(133, 184, 129) : Color.FromRgb(208, 177, 105)) : Color.FromRgb(196, 123, 116);
+
+        if (fromTimer && !IsVisible)
+        {
+            UpdateCaptureIndicatorCore(status, audioWarning, color, advanceBlink, updateVisuals: false);
+            bool canSave = running && status!.AvailableSeconds >= 1 && status.SavesInProgress < 2;
+            SaveReplayButton.IsEnabled = canSave;
+            SaveAllScreensButton.IsEnabled = canSave;
+            if (!_captureBusy && !_closing && _capture is DesktopReplaySession failedBackground && status is { Running: false, Error: not null })
+                _ = FinishFailedCaptureAsync(failedBackground);
+            return;
+        }
+
         UpdateCaptureMotion(running, color);
         RenderCaptureIndicator(status, audioWarning, color, advanceBlink);
         HistoryProgress.Value = running ? Math.Clamp(status!.AvailableSeconds / (_captureSettings?.HistorySeconds ?? 120), 0, 1) : 0;
@@ -407,7 +628,10 @@ public partial class OverlayWindow
             _ = FinishFailedCaptureAsync(failed);
     }
 
-    internal void RenderCaptureIndicator(ReplayStatus? status, bool audioWarning, Color color, bool advanceBlink = false)
+    internal void RenderCaptureIndicator(ReplayStatus? status, bool audioWarning, Color color, bool advanceBlink = false) =>
+        UpdateCaptureIndicatorCore(status, audioWarning, color, advanceBlink, updateVisuals: true);
+
+    private void UpdateCaptureIndicatorCore(ReplayStatus? status, bool audioWarning, Color color, bool advanceBlink, bool updateVisuals)
     {
         bool running = status is { Running: true, Recovering: false };
         bool recovering = status is { Running: true, Recovering: true };
@@ -434,16 +658,21 @@ public partial class OverlayWindow
         else if (!_captureBlinkActive) _captureBlinkLit = true;
         else if (advanceBlink) _captureBlinkLit = !_captureBlinkLit;
         _captureBlinkActive = interrupted;
-        CaptureStatusText.Text = state;
-        CaptureStateGlyph.Symbol = running ? Wpf.Ui.Controls.SymbolRegular.Video24 : Wpf.Ui.Controls.SymbolRegular.VideoOff24;
-        HeaderCaptureGlyph.Symbol = CaptureStateGlyph.Symbol;
-        HeaderCaptureGlyph.Visibility = interrupted ? Visibility.Hidden : Visibility.Visible;
-        HeaderCaptureErrorDot.Visibility = interrupted ? Visibility.Visible : Visibility.Collapsed;
-        HeaderCaptureErrorDot.Opacity = _captureBlinkLit ? 1 : 0;
-        HeaderCaptureStatus.ToolTip = state;
-        System.Windows.Automation.AutomationProperties.SetName(HeaderCaptureStatus, state);
-        CaptureFailureText.Text = _captureFailure ?? "";
-        CaptureFailureText.Visibility = _captureFailure is null ? Visibility.Collapsed : Visibility.Visible;
+
+        if (updateVisuals)
+        {
+            CaptureStatusText.Text = state;
+            CaptureStateGlyph.Symbol = running ? Wpf.Ui.Controls.SymbolRegular.Video24 : Wpf.Ui.Controls.SymbolRegular.VideoOff24;
+            HeaderCaptureGlyph.Symbol = CaptureStateGlyph.Symbol;
+            HeaderCaptureGlyph.Visibility = interrupted ? Visibility.Hidden : Visibility.Visible;
+            HeaderCaptureErrorDot.Visibility = interrupted ? Visibility.Visible : Visibility.Collapsed;
+            HeaderCaptureErrorDot.Opacity = _captureBlinkLit ? 1 : 0;
+            HeaderCaptureStatus.ToolTip = state;
+            System.Windows.Automation.AutomationProperties.SetName(HeaderCaptureStatus, state);
+            CaptureFailureText.Text = _captureFailure ?? "";
+            CaptureFailureText.Visibility = _captureFailure is null ? Visibility.Collapsed : Visibility.Visible;
+        }
+
         Color? trayColor = color;
         if (interrupted) trayColor = _captureBlinkLit ? Color.FromRgb(240, 82, 82) : null;
         try { _tray?.SetStatus(trayColor, "Rewind " + AppVersion.Display + " · " + state); }
@@ -478,25 +707,69 @@ public partial class OverlayWindow
         args.Cancel = true;
         if (_closing) return;
         _closing = true;
+        _resumeRecordingAfterSleep = false;
+        _powerResumeCancellation?.Cancel();
+        _identifyMonitorsCancellation?.Cancel();
         CancelReplayDurationSelection();
         CaptureToggle.IsEnabled = false;
         SetCaptureMessage(() => Localization.Text("Message.StoppingCaptureAndFinishingSaves"));
-        while (_captureBusy) await Task.Delay(50);
-        await StopAudioMonitoringAsync();
-        try { if (_capture is not null) await _capture.DisposeAsync(); }
-        catch (Exception error) { _telemetry.Event("shutdown-error", new { error.Message }); }
-        if (_player is not null) await ClosePlayerExtensionAsync();
-        try { await Task.WhenAll(_closingPlayers.ToArray()); }
-        catch (Exception error) { _telemetry.Event("player-shutdown-error", new { error.Message }); }
-        _capture = null;
-        _captureCloseAllowed = true;
-        Close();
+        try
+        {
+            while (_captureBusy) await Task.Delay(50);
+            await StopAudioMonitoringAsync();
+            try { if (_capture is not null) await _capture.DisposeAsync(); }
+            catch (Exception error) { _telemetry.Event("shutdown-error", new { error.Message }); }
+            if (_player is not null) await ClosePlayerExtensionAsync();
+            try { await Task.WhenAll(_closingPlayers.ToArray()); }
+            catch (Exception error) { _telemetry.Event("player-shutdown-error", new { error.Message }); }
+        }
+        catch (Exception error)
+        {
+            _telemetry.Event("shutdown-error", new { error.Message });
+        }
+        finally
+        {
+            _capture = null;
+            _captureCloseAllowed = true;
+            try { Close(); }
+            catch (InvalidOperationException) { }
+        }
     }
 
-    private void LoadSavedReplays(string root)
+    private async Task LoadSavedReplaysAsync(string root)
+    {
+        int version = ++_savedReplaysVersion;
+        List<Clip> discovered;
+        try
+        {
+            discovered = await Task.Run(() => ScanSavedReplays(root));
+        }
+        catch (Exception error)
+        {
+            _telemetry.Event("gallery-index-error", new { root, error.Message });
+            return;
+        }
+        await Dispatcher.InvokeAsync(() =>
+        {
+            if (_closing || version != _savedReplaysVersion || discovered.Count == 0) return;
+            bool added = false;
+            foreach (Clip clip in discovered)
+            {
+                if (_clips.Any(known => known.Video == clip.Video || clip.EventId is not null && known.EventId == clip.EventId)) continue;
+                _clips.Insert(0, clip);
+                added = true;
+            }
+            if (_clips.Count > 20) _clips.RemoveRange(20, _clips.Count - 20);
+            if (!added) return;
+            if (_libraryReady) ApplyCatalogSnapshot();
+            else RenderClipCards();
+        });
+    }
+
+    private List<Clip> ScanSavedReplays(string root)
     {
         string folder = Path.Combine(root, "Clips");
-        if (!Directory.Exists(folder)) return;
+        if (!Directory.Exists(folder)) return [];
         var recent = new List<Clip>();
         foreach (string file in Directory.EnumerateFiles(folder, "*.mp4", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true }).Where(file => !file.EndsWith(".partial.mp4", StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(File.GetLastWriteTimeUtc).Take(60))
@@ -508,22 +781,25 @@ public partial class OverlayWindow
             }
             catch (Exception error) when (error is IOException or JsonException) { _telemetry.Event("gallery-index-error", new { file, error.Message }); }
         }
+        var grouped = new List<Clip>();
         foreach (var group in recent.GroupBy(clip => clip.EventId ?? clip.Video).Take(20).Reverse())
         {
             Clip clip = group.First();
-            if (_clips.Any(known => known.Video == clip.Video || clip.EventId is not null && known.EventId == clip.EventId)) continue;
-            _clips.Insert(0, group.Count() > 1 ? clip with { Screens = group.ToArray() } : clip);
+            grouped.Add(group.Count() > 1 ? clip with { Screens = group.ToArray() } : clip);
         }
+        return grouped;
     }
 
     internal static Clip ClipFromReplay(SavedReplay replay, bool includeScreens = true)
     {
-        var clip = new Clip("Повтор " + Path.GetFileNameWithoutExtension(replay.File),
-        $"{replay.Width} × {replay.Height} · {replay.Fps:F0} FPS" + (replay.AudioSources is { Length: > 0 } sources
-            ? $" · дорожек: {sources.Length}" : replay.HasSystemAudio ? " · системный звук" : " · без звука"),
-        replay.File, replay.Thumbnail, [null, null, null], replay.Duration, replay.Fps,
-        replay.AudioSources is null && replay.HasSystemAudio, replay.AudioSources, replay.MonitorDeviceName, replay.EventId,
-        ApplicationName: replay.ApplicationName, SessionId: replay.SessionId, SessionStartedUtc: replay.SessionStartedUtc, SavedAtUtc: replay.SavedAtUtc);
+        string audioSummary = replay.AudioSources is { Length: > 0 } sources
+            ? " · " + Localization.Format("Clip.AudioTracks", sources.Length)
+            : replay.HasSystemAudio ? " · " + Localization.Text("Clip.SystemAudio") : " · " + Localization.Text("Clip.NoAudio");
+        var clip = new Clip(Localization.Format("Clip.Title", Path.GetFileNameWithoutExtension(replay.File)),
+            $"{replay.Width} × {replay.Height} · {replay.Fps:F0} FPS{audioSummary}",
+            replay.File, replay.Thumbnail, [null, null, null], replay.Duration, replay.Fps,
+            replay.AudioSources is null && replay.HasSystemAudio, replay.AudioSources, replay.MonitorDeviceName, replay.EventId,
+            ApplicationName: replay.ApplicationName, SessionId: replay.SessionId, SessionStartedUtc: replay.SessionStartedUtc, SavedAtUtc: replay.SavedAtUtc);
         if (!includeScreens || replay.RelatedFiles is not { Length: > 1 }) return clip;
         var screens = new List<Clip>();
         foreach (string file in replay.RelatedFiles)
@@ -536,7 +812,6 @@ public partial class OverlayWindow
             }
             catch (Exception error) when (error is IOException or JsonException) { }
         }
-        return screens.Count > 1 ? clip with { Title = $"Повтор · экранов: {screens.Count}", Screens = screens.ToArray() } : clip;
+        return screens.Count > 1 ? clip with { Title = Localization.Format("Clip.MultiScreenTitle", screens.Count), Screens = screens.ToArray() } : clip;
     }
-
 }

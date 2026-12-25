@@ -10,29 +10,29 @@ public sealed class NativeVideoView : HwndHost
     public event EventHandler? Clicked;
     public nint SurfaceHandle => Handle;
 
-    protected override HandleRef BuildWindowCore(HandleRef parent)
+    protected override HandleRef BuildWindowCore(HandleRef hwndParent)
     {
         // STATIC/SS_BLACKRECT даёт чёрный фон при смене кадра и освобождении видеовыхода.
-        nint handle = CreateWindowEx(0, "STATIC", "", 0x56000104, 0, 0, 0, 0, parent.Handle, 0, 0, 0);
+        nint handle = CreateWindowEx(0, "STATIC", "", 0x56000104, 0, 0, 0, 0, hwndParent.Handle, 0, 0, 0);
         if (handle == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
         return new HandleRef(this, handle);
     }
 
-    protected override nint WndProc(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
+    protected override nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
-        if (message == 0x0014)
+        if (msg == 0x0014)
         {
-            GetClientRect(hwnd, out Native.Rect bounds); FillRect(wParam, ref bounds, GetStockObject(4));
+            if (GetClientRect(hwnd, out Native.Rect bounds)) _ = FillRect(wParam, ref bounds, GetStockObject(4));
             handled = true; return 1;
         }
-        if (message == 0x0201 || message == 0x0210 && ((long)wParam & 0xffff) == 0x0201)
+        if (msg == 0x0201 || msg == 0x0210 && ((long)wParam & 0xffff) == 0x0201)
             Dispatcher.BeginInvoke(() => Clicked?.Invoke(this, EventArgs.Empty));
-        return base.WndProc(hwnd, message, wParam, lParam, ref handled);
+        return base.WndProc(hwnd, msg, wParam, lParam, ref handled);
     }
 
-    protected override void DestroyWindowCore(HandleRef window)
+    protected override void DestroyWindowCore(HandleRef hwnd)
     {
-        DestroyWindow(window.Handle);
+        _ = DestroyWindow(hwnd.Handle);
     }
 
     [DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = CharSet.Unicode, SetLastError = true)]

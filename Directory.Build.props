@@ -1,0 +1,15 @@
+<Project>
+  <PropertyGroup>
+    <_RewindVersionJson Condition="Exists('$(MSBuildThisFileDirectory)version.json')">$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)version.json'))</_RewindVersionJson>
+    <_RewindParsedVersion Condition="'$(_RewindVersionJson)' != ''">$([System.Text.RegularExpressions.Regex]::Match('$(_RewindVersionJson)', '"version"\s*:\s*"([^"]+)"').Groups[1].Value)</_RewindParsedVersion>
+    <Version Condition="'$(Version)' == '' and '$(_RewindParsedVersion)' != ''">$(_RewindParsedVersion)</Version>
+    <NeutralLanguage>en</NeutralLanguage>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <UseSharedCompilation>false</UseSharedCompilation>
+  </PropertyGroup>
+</Project>

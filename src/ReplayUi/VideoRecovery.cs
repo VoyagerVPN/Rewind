@@ -34,7 +34,7 @@ internal static class VideoRecovery
                 ["-hide_banner", "-v", "error", "-nostdin", "-xerror", "-err_detect", "explode", "-threads", "2",
                  "-ss", seconds.ToString("F3", CultureInfo.InvariantCulture), "-i", file, "-map", "0:v:0", "-t", "0.5",
                  "-an", "-sn", "-dn", "-progress", "pipe:1", "-nostats", "-f", "null", "-"],
-                TimeSpan.FromSeconds(5), cancellation, nonFatalDiagnostics: _ => { });
+                TimeSpan.FromSeconds(5), nonFatalDiagnostics: _ => { }, cancellation: cancellation);
             if (!progress.Split('\n').Any(line => line.StartsWith("frame=", StringComparison.Ordinal) && int.TryParse(line.AsSpan(6).Trim(), out int frames) && frames > 0))
                 throw new InvalidDataException(Localization.Text("Message.ThisSegmentHasNoReadableFrames"));
         }

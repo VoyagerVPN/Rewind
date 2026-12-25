@@ -83,8 +83,9 @@ ShadowPlay сравнивается в составе NVIDIA App. У Action! е�
 <summary>Проверки для разработки</summary>
 
 ```powershell
-dotnet run --project tests/ReplayUiChecks/ReplayUiChecks.csproj --artifacts-path .cache/tests
+dotnet test tests/ReplayUiChecks/ReplayUiChecks.csproj --artifacts-path .cache/tests
 dotnet run --project tests/LocalizationUiChecks/LocalizationUiChecks.csproj --artifacts-path .cache/l10n-ui-tests
+node tests/check-native-capture.cjs
 node tests/check-nsis.cjs "C:\путь\к\NSIS\makensis.exe"
 ```
 

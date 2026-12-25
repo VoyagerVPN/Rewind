@@ -1,8 +1,11 @@
 Unicode true
 RequestExecutionLevel user
-ManifestDPIAware true
+AllowRootDirInstall true
+ManifestDPIAwareness PerMonitorV2
+ManifestSupportedOS all
+ManifestLongPathAware true
 CRCCheck force
-SetCompressor zlib
+SetCompressor /SOLID lzma
 
 !include "LogicLib.nsh"
 !include "x64.nsh"
@@ -39,24 +42,130 @@ LangString UninstallPathFailed ${LANG_ENGLISH} "The folder does not match the re
 LangString UninstallPathFailed ${LANG_RUSSIAN} "Папка не соответствует зарегистрированной установке Rewind."
 LangString UninstallFailed ${LANG_ENGLISH} "Close Rewind and try uninstalling again."
 LangString UninstallFailed ${LANG_RUSSIAN} "Закройте Rewind и повторите удаление."
+LangString CloseRunningPrompt ${LANG_ENGLISH} "Rewind is currently running. Close Rewind automatically and continue?"
+LangString CloseRunningPrompt ${LANG_RUSSIAN} "Rewind сейчас запущен. Закрыть Rewind автоматически и продолжить?"
+LangString CloseRunningFailed ${LANG_ENGLISH} "Could not close Rewind automatically. Close Rewind manually and try again."
+LangString CloseRunningFailed ${LANG_RUSSIAN} "Не удалось автоматически закрыть Rewind. Закройте Rewind вручную и повторите попытку."
 Caption "$(SetupCaption)"
 UninstallCaption "$(RemoveCaption)"
 VIProductVersion "${VERSION}.0"
-VIAddVersionKey /LANG=1049 "ProductName" "${PRODUCT}"
-VIAddVersionKey /LANG=1049 "ProductVersion" "${VERSION}"
-VIAddVersionKey /LANG=1049 "FileVersion" "${VERSION}.0"
-VIAddVersionKey /LANG=1049 "FileDescription" "Установщик Rewind"
-VIAddVersionKey /LANG=1049 "LegalCopyright" "Rewind contributors"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "${PRODUCT}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}.0"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "Rewind Setup"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "Rewind contributors"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Rewind contributors"
+VIAddVersionKey /LANG=${LANG_RUSSIAN} "ProductName" "${PRODUCT}"
+VIAddVersionKey /LANG=${LANG_RUSSIAN} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_RUSSIAN} "FileVersion" "${VERSION}.0"
+VIAddVersionKey /LANG=${LANG_RUSSIAN} "FileDescription" "Установщик Rewind"
+VIAddVersionKey /LANG=${LANG_RUSSIAN} "CompanyName" "Rewind contributors"
+VIAddVersionKey /LANG=${LANG_RUSSIAN} "LegalCopyright" "Rewind contributors"
 
 Var AutoStart
 Var DataDirectory
 Var ReplaysDirectory
 Var SetupLanguage
+Var IsUpgrade
 
 UninstPage uninstConfirm
 UninstPage instfiles
 
+!macro DefineStopRunning un
+Function ${un}IsFileLocked
+  Exch $0
+  Push $1
+  Push $2
+  IfFileExists "$0" 0 notLocked_${un}
+  ; GENERIC_WRITE (0x40000000) | DELETE (0x00010000) = 0x40010000
+  ; dwShareMode = 0, OPEN_EXISTING = 3, FILE_ATTRIBUTE_NORMAL = 0x80
+  System::Call 'kernel32::CreateFileW(w r0, i 0x40010000, i 0, p 0, i 3, i 0x80, p 0) p .r1 ?e'
+  Pop $2
+  ${If} $1 == -1
+  ${OrIf} $1 == 0
+    ${If} $2 == 2
+    ${OrIf} $2 == 3
+      StrCpy $0 0
+    ${Else}
+      StrCpy $0 1
+    ${EndIf}
+  ${Else}
+    System::Call 'kernel32::CloseHandle(p r1)'
+    StrCpy $0 0
+  ${EndIf}
+  Goto done_${un}
+  notLocked_${un}:
+    StrCpy $0 0
+  done_${un}:
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+Function ${un}IsRewindLocked
+  Push $0
+  Push "$INSTDIR\Rewind.exe"
+  Call ${un}IsFileLocked
+  Pop $0
+  ${If} $0 == 0
+    Push "$INSTDIR\capture\Rewind.CaptureWorker.exe"
+    Call ${un}IsFileLocked
+    Pop $0
+  ${EndIf}
+  Exch $0
+FunctionEnd
+
+Function ${un}EnsureRewindStopped
+  Push $0
+  Push $1
+  Push $2
+  Call ${un}IsRewindLocked
+  Pop $0
+  ${If} $0 == 0
+    Goto stopped_${un}
+  ${EndIf}
+
+  IfSilent closeNow_${un}
+  MessageBox MB_YESNO|MB_ICONQUESTION "$(CloseRunningPrompt)" IDYES closeNow_${un}
+  SetErrorLevel 1
+  Quit
+
+  closeNow_${un}:
+  System::Call 'kernel32::SetEnvironmentVariableW(w "REWIND_STOP_DIR", w "$INSTDIR")'
+  StrCpy $2 "$SYSDIR\WindowsPowerShell\v1.0\powershell.exe"
+  IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +2
+    StrCpy $2 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  nsExec::Exec '"$2" -NoProfile -NonInteractive -WindowStyle Hidden -Command "$$d=[IO.Path]::GetFullPath($$env:REWIND_STOP_DIR).TrimEnd([char]92);$$t=@((Join-Path $$d Rewind.exe),(Join-Path $$d capture\Rewind.CaptureWorker.exe));$$ps=@(Get-Process -Name Rewind,Rewind.CaptureWorker -EA 0|?{$$_.Path -and ($$t -contains [IO.Path]::GetFullPath($$_.Path))});foreach($$p in $$ps){try{[void]$$p.CloseMainWindow()}catch{};& taskkill.exe /PID $$p.Id /T 2>$$null|Out-Null};if($$ps.Count -gt 0){$$end=[DateTime]::UtcNow.AddSeconds(3);while([DateTime]::UtcNow -lt $$end -and ($$ps|?{-not $$_.HasExited})){sleep -m 100};foreach($$p in $$ps){if(-not $$p.HasExited){Stop-Process -Id $$p.Id -Force -EA 0}}}"'
+  Pop $1
+  System::Call 'kernel32::SetEnvironmentVariableW(w "REWIND_STOP_DIR", p 0)'
+
+  StrCpy $1 0
+  ${DoWhile} $1 < 10
+    Call ${un}IsRewindLocked
+    Pop $0
+    ${If} $0 == 0
+      Goto stopped_${un}
+    ${EndIf}
+    Sleep 250
+    IntOp $1 $1 + 1
+  ${Loop}
+
+  MessageBox MB_ICONSTOP "$(CloseRunningFailed)" /SD IDOK
+  SetErrorLevel 2
+  Quit
+
+  stopped_${un}:
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+!macroend
+
+!insertmacro DefineStopRunning ""
+!insertmacro DefineStopRunning "un."
+
 Function .onInit
+  SetRegView 64
   StrCpy $DataDirectory "$LOCALAPPDATA\Rewind\Data"
   StrCpy $ReplaysDirectory "$VIDEOS\Rewind"
   ${GetParameters} $0
@@ -77,6 +186,24 @@ Function .onInit
     Quit
   ${EndIf}
   IfSilent backend
+
+  ; Prevent opening two interactive setup wizards or starting UI during a silent install.
+  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\${PRODUCT}.Setup") p .r0'
+  ${If} $0 != 0
+    System::Call 'kernel32::CloseHandle(p r0)'
+    MessageBox MB_ICONSTOP "$(LockFailed)" /SD IDOK
+    SetErrorLevel 1
+    Quit
+  ${EndIf}
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\${PRODUCT}.Setup.UI") p .r0 ?e'
+  Pop $1
+  ${If} $0 == 0
+  ${OrIf} $1 == 183
+    MessageBox MB_ICONSTOP "$(LockFailed)" /SD IDOK
+    SetErrorLevel 1
+    Quit
+  ${EndIf}
+
   InitPluginsDir
   ClearErrors
   !include "${BOOTSTRAP_LIST}"
@@ -141,7 +268,6 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
-
 Function NormalizeFolder
   Exch $0
   Push $1
@@ -152,6 +278,28 @@ Function NormalizeFolder
     ${If} $1 > 0
     ${AndIf} $1 < ${NSIS_MAX_STRLEN}
       StrCpy $0 "$2"
+      ${Do}
+        StrLen $1 $0
+        ${If} $1 <= 3
+          ${ExitDo}
+        ${EndIf}
+        StrCpy $2 $0 1 -1
+        ${If} $2 != "\"
+          ${ExitDo}
+        ${EndIf}
+        IntOp $1 $1 - 1
+        StrCpy $0 $0 $1
+      ${Loop}
+      StrLen $1 $0
+      ${If} $1 <= 3
+        StrCpy $0 ""
+      ${Else}
+        StrCpy $2 $0 3
+        System::Call 'kernel32::GetDriveTypeW(w r2) i .r1'
+        ${If} $1 != 3
+          StrCpy $0 ""
+        ${EndIf}
+      ${EndIf}
     ${Else}
       StrCpy $0 ""
     ${EndIf}
@@ -161,6 +309,40 @@ Function NormalizeFolder
   Pop $2
   Pop $1
   Exch $0
+FunctionEnd
+
+Function IsEqualOrNested
+  Exch $1
+  Exch
+  Exch $0
+  Push $2
+  Push $3
+  Push $4
+  ${If} $0 == $1
+    StrCpy $0 1
+  ${Else}
+    StrCpy $2 "$0\"
+    StrLen $3 $2
+    StrCpy $4 $1 $3
+    ${If} $4 == $2
+      StrCpy $0 1
+    ${Else}
+      StrCpy $2 "$1\"
+      StrLen $3 $2
+      StrCpy $4 $0 $3
+      ${If} $4 == $2
+        StrCpy $0 1
+      ${Else}
+        StrCpy $0 0
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  Pop $4
+  Pop $3
+  Pop $2
+  Exch $0
+  Exch
+  Pop $1
 FunctionEnd
 
 Function ValidateFolders
@@ -178,33 +360,92 @@ Function ValidateFolders
   ${If} $INSTDIR == ""
   ${OrIf} $DataDirectory == ""
   ${OrIf} $ReplaysDirectory == ""
-  ${OrIf} $INSTDIR == $DataDirectory
-  ${OrIf} $INSTDIR == $ReplaysDirectory
-  ${OrIf} $DataDirectory == $ReplaysDirectory
     SetErrors
+    Return
+  ${EndIf}
+
+  Push $INSTDIR
+  Push $DataDirectory
+  Call IsEqualOrNested
+  Pop $0
+  ${If} $0 == 1
+    SetErrors
+    Return
+  ${EndIf}
+
+  Push $INSTDIR
+  Push $ReplaysDirectory
+  Call IsEqualOrNested
+  Pop $0
+  ${If} $0 == 1
+    SetErrors
+    Return
+  ${EndIf}
+
+  Push $DataDirectory
+  Push $ReplaysDirectory
+  Call IsEqualOrNested
+  Pop $0
+  ${If} $0 == 1
+    SetErrors
+    Return
   ${EndIf}
 FunctionEnd
 
 Section "Rewind"
   Call ValidateFolders
   IfErrors invalidPaths
+
+  StrCpy $IsUpgrade "0"
   ReadRegStr $0 HKCU "${REGKEY}" "InstallLocation"
   ${If} $0 != ""
-    Goto occupied
+    Push $0
+    Call NormalizeFolder
+    Pop $0
+    ${If} $0 == $INSTDIR
+      StrCpy $IsUpgrade "1"
+    ${Else}
+      Goto occupied
+    ${EndIf}
+  ${Else}
+    StrCpy $2 "0"
+    ClearErrors
+    FindFirst $0 $1 "$INSTDIR\*"
+    ${IfNot} ${Errors}
+      ${Do}
+        ${If} $1 == ".cache"
+          StrCpy $2 "1"
+        ${ElseIf} $1 != "."
+        ${AndIf} $1 != ".."
+        ${AndIf} $1 != "Data"
+          FindClose $0
+          Goto occupied
+        ${EndIf}
+        FindNext $0 $1
+      ${LoopUntil} ${Errors}
+      FindClose $0
+    ${EndIf}
+    ${If} $2 == "1"
+      Delete "$INSTDIR\.cache\video\mpv\*.*"
+      RMDir "$INSTDIR\.cache\video\mpv"
+      RMDir "$INSTDIR\.cache\video"
+      RMDir "$INSTDIR\.cache"
+      IfFileExists "$INSTDIR\.cache\*.*" occupied
+    ${EndIf}
   ${EndIf}
-  ClearErrors
-  FindFirst $0 $1 "$INSTDIR\*"
-  ${IfNot} ${Errors}
-    ${Do}
-      ${If} $1 != "."
-      ${AndIf} $1 != ".."
-      ${AndIf} $1 != "Data"
-        FindClose $0
-        Goto occupied
-      ${EndIf}
-      FindNext $0 $1
-    ${LoopUntil} ${Errors}
-    FindClose $0
+
+  ${If} $IsUpgrade == "1"
+    Call EnsureRewindStopped
+    ${If} $AutoStart == ""
+      IfFileExists "$SMSTARTUP\${PRODUCT}.lnk" 0 +2
+        StrCpy $AutoStart "1"
+      IfFileExists "$SMSTARTUP\${PRODUCT} (Setup).lnk" 0 +2
+        StrCpy $AutoStart "1"
+    ${EndIf}
+    ClearErrors
+    !insertmacro RemovePayload
+    IfErrors failed
+    Delete "$SMSTARTUP\${PRODUCT} (Setup).lnk"
   ${EndIf}
 
   ClearErrors
@@ -219,14 +460,22 @@ Section "Rewind"
   IfErrors failed
   CreateDirectory "$SMPROGRAMS\${PRODUCT}"
   CreateShortCut "$SMPROGRAMS\${PRODUCT}\Rewind.lnk" "$INSTDIR\Rewind.exe"
+  Delete "$SMSTARTUP\${PRODUCT} (Setup).lnk"
   ${If} $AutoStart == "1"
-    CreateShortCut "$SMSTARTUP\${PRODUCT} (Setup).lnk" "$INSTDIR\Rewind.exe" "--background"
+    CreateShortCut "$SMSTARTUP\${PRODUCT}.lnk" "$INSTDIR\Rewind.exe" "--background"
+  ${ElseIf} $AutoStart == "0"
+    Delete "$SMSTARTUP\${PRODUCT}.lnk"
   ${EndIf}
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  ClearErrors
   WriteRegStr HKCU "${REGKEY}" "DisplayName" "${PRODUCT}"
   WriteRegStr HKCU "${REGKEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${REGKEY}" "Publisher" "Rewind contributors"
   WriteRegStr HKCU "${REGKEY}" "DisplayIcon" "$INSTDIR\Rewind.exe"
   WriteRegStr HKCU "${REGKEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${REGKEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
+  WriteRegStr HKCU "${REGKEY}" "QuietUninstallString" '$\"$INSTDIR\Uninstall.exe$\" /S'
+  WriteRegDWORD HKCU "${REGKEY}" "EstimatedSize" "$0"
   WriteRegDWORD HKCU "${REGKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${REGKEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${REGKEY}" "InstallLanguage" $LANGUAGE
@@ -249,18 +498,44 @@ Section "Rewind"
   done:
 SectionEnd
 
+Function un.NormalizeTrailingSlash
+  Exch $0
+  Push $1
+  Push $2
+  ${Do}
+    StrLen $1 $0
+    ${If} $1 <= 3
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $2 $0 1 -1
+    ${If} $2 != "\"
+      ${ExitDo}
+    ${EndIf}
+    IntOp $1 $1 - 1
+    StrCpy $0 $0 $1
+  ${Loop}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
 Function un.onInit
+  SetRegView 64
   ReadRegDWORD $1 HKCU "${REGKEY}" "InstallLanguage"
   ${If} $1 == ${LANG_ENGLISH}
   ${OrIf} $1 == ${LANG_RUSSIAN}
     StrCpy $LANGUAGE $1
   ${EndIf}
   ReadRegStr $0 HKCU "${REGKEY}" "InstallLocation"
+  Push $0
+  Call un.NormalizeTrailingSlash
+  Pop $0
   ${If} $0 != $INSTDIR
     MessageBox MB_ICONSTOP "$(UninstallPathFailed)" /SD IDOK
     SetErrorLevel 1
     Quit
   ${EndIf}
+  Call un.EnsureRewindStopped
 FunctionEnd
 
 Section "Uninstall"

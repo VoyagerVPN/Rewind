@@ -77,6 +77,18 @@ Install Node.js 24, .NET 10 SDK, Visual Studio Build Tools with MSVC x64, a Wind
    ```
 3. Run `Rewind-Setup.exe` from `.cache/nsis/<build-id>/`. To upgrade, first uninstall the previous version through Windows Installed apps. Keep the data and replay folders to preserve your settings and clips.
 
+<details>
+<summary>Development checks</summary>
+
+```powershell
+dotnet test tests/ReplayUiChecks/ReplayUiChecks.csproj --artifacts-path .cache/tests
+dotnet run --project tests/LocalizationUiChecks/LocalizationUiChecks.csproj --artifacts-path .cache/l10n-ui-tests
+node tests/check-native-capture.cjs
+node tests/check-nsis.cjs "C:/path/to/NSIS/makensis.exe"
+```
+
+</details>
+
 ## License
 
 [GNU GPL v3.0 only](LICENSE). Dependency licenses and sources are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

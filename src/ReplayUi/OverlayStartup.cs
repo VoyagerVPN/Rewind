@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
 
@@ -17,7 +18,49 @@ public partial class OverlayWindow
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException)
         { SettingsMessageText.Text = Localization.Text("Message.CouldNotReadStartupSettings") + error.Message; }
         AlwaysRecordAtStartup.IsChecked = _startupPreferences.AlwaysStartRecording;
+        RefreshAutostartPresentation();
         _startupPreferencesReady = true;
+    }
+
+    private void RefreshAutostartPresentation()
+    {
+        bool previousReady = _startupPreferencesReady;
+        _startupPreferencesReady = false;
+        try
+        {
+            AutostartState state = WindowsAutostart.GetState();
+            StartWithWindows.IsChecked = state == AutostartState.Enabled;
+            StartWithWindowsHint.Text = state == AutostartState.BlockedByWindows
+                ? Localization.Text("Message.AutostartDisabledInWindowsSettings")
+                : Localization.Text("Ui.LaunchRewindInBackgroundAtWindowsSignIn");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or COMException)
+        {
+            StartWithWindows.IsChecked = false;
+            StartWithWindowsHint.Text = Localization.Text("Ui.LaunchRewindInBackgroundAtWindowsSignIn");
+            _telemetry.Event("autostart-read-error", new { error.Message });
+        }
+        finally
+        {
+            _startupPreferencesReady = previousReady;
+        }
+    }
+
+    private void OnStartWithWindowsChanged(object sender, RoutedEventArgs args)
+    {
+        if (!_startupPreferencesReady) return;
+        bool desired = StartWithWindows.IsChecked == true;
+        try
+        {
+            WindowsAutostart.SetEnabled(desired);
+            SettingsMessageText.Text = "";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or COMException)
+        {
+            SettingsMessageText.Text = Localization.Text("Message.CouldNotUpdateWindowsAutostart") + " " + error.Message;
+            _telemetry.Event("autostart-write-error", new { desired, error.Message });
+        }
+        RefreshAutostartPresentation();
     }
 
     private void OnAlwaysRecordAtStartupChanged(object sender, RoutedEventArgs args)

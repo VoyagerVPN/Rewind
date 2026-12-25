@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <SatelliteResourceLanguages>en;ru</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <Import Project="$(REWIND_BUILD_PROPS)" Condition="'$(REWIND_BUILD_PROPS)' != ''" />
+  <ItemGroup>
+    <InternalsVisibleTo Include="Rewind" />
+    <InternalsVisibleTo Include="ReplayUiChecks" />
+    <InternalsVisibleTo Include="LocalizationUiChecks" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Update="Languages/Strings.resx">
+      <LogicalName>Rewind.Preview.Languages.Strings.resources</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Update="Languages/Strings.ru.resx">
+      <LogicalName>Rewind.Preview.Languages.Strings.ru.resources</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+</Project>

@@ -1,7 +1,6 @@
-using System.IO;
 using System.Diagnostics;
+using System.IO;
 using System.IO.Pipes;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
@@ -12,6 +11,12 @@ using Rewind.Preview;
 
 internal static class Program
 {
+    private static readonly double[] OverlayRegionScales = [1d, 1.25];
+    private static readonly string[] VerifiedOverlayRegionChecks =
+        ["sidebar-visible", "player-visible", "top-bottom-gaps", "side-gaps", "100-and-125-percent-dpi", "reset-after-player-close"];
+    private static readonly (string Culture, string Expected)[] SystemDefaultLanguageCases =
+        [("ru-RU", "ru"), ("en-GB", "en"), ("ja-JP", "en")];
+
     [STAThread]
     private static void Main(string[] args)
     {
@@ -23,7 +28,13 @@ internal static class Program
             if (new LanguagePreferencesFile(absent).Load() != expected) throw new InvalidOperationException("Incorrect system-language default for " + culture);
             return;
         }
+        if (args is ["--validate", string validateDirectory])
+        {
+            RunCaptureValidation(validateDirectory);
+            return;
+        }
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        RewindThemeHelper.EnsureLoaded(app);
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(app.Dispatcher));
         ushort systemLanguage = GetUserDefaultUILanguage();
         string directory = Path.Combine(Path.GetTempPath(), "rewind-language-ui-" + Guid.NewGuid().ToString("N"));
@@ -42,11 +53,9 @@ internal static class Program
             using var shortcutWindow = new HwndSource(new HwndSourceParameters("Rewind shortcut check"));
             try
             {
-                var register = typeof(OverlayWindow).GetMethod("RegisterHotkeys", BindingFlags.Instance | BindingFlags.NonPublic)
-                    ?? throw new InvalidOperationException("Shortcut registration is unavailable.");
-                register.Invoke(panel, [shortcutWindow.Handle]);
+                panel.RegisterHotkeys(shortcutWindow.Handle);
             }
-            finally { UnregisterHotKey(0, conflictId); }
+            finally { _ = UnregisterHotKey(0, conflictId); }
             var shortcutStatus = (TextBlock)panel.FindName("SaveHotkeyStatus");
             if (shortcutStatus.Text != "Сочетание уже зарегистрировано в Windows (1409). Выбери другое или повтори попытку.")
                 throw new InvalidOperationException("A Windows shortcut conflict must initially be shown in Russian.");
@@ -66,10 +75,9 @@ internal static class Program
                     throw new InvalidOperationException("A failed save must keep the selected language and report the error.");
             }
             nint foreground = GetForegroundWindow();
-            var showToast = typeof(OverlayWindow).GetMethod("ShowLocalizedActionToast", BindingFlags.Instance | BindingFlags.NonPublic)
-                ?? throw new InvalidOperationException("Localized notifications are unavailable.");
-            showToast.Invoke(panel, ["language-test", "Message.SavingReplay", (Func<string>)(() => Rewind.Preview.Localization.Text("Message.PreparingVideo")),
-                Wpf.Ui.Controls.SymbolRegular.Save24, null, false, true, null]);
+            panel.ShowLocalizedActionToast("language-test", "Message.SavingReplay",
+                () => Rewind.Preview.Localization.Text("Message.PreparingVideo"),
+                Wpf.Ui.Controls.SymbolRegular.Save24, persistent: true);
             Window toast = app.Windows.OfType<Window>().Single(window => window.FindName("ToastTitle") is TextBlock title && title.Text == "Сохранение повтора…");
             if (GetForegroundWindow() != foreground) throw new InvalidOperationException("A notification must not activate another window.");
             language.SelectedIndex = 0;
@@ -107,12 +115,94 @@ internal static class Program
         finally { app.Shutdown(); Directory.Delete(directory, true); }
     }
 
+    private static void RunCaptureValidation(string folder)
+    {
+        var validationApp = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+        RewindThemeHelper.EnsureLoaded(validationApp);
+        validationApp.Startup += async (_, _) =>
+        {
+            try
+            {
+                using var telemetry = new UiTelemetry(validationApp.Dispatcher, folder, () => false);
+                var player = new ReplayPlayerView(telemetry, folder);
+                await player.ClosePlayerAsync();
+                var panel = new OverlayWindow([], folder);
+                try { CheckCaptureIndicator(panel); }
+                finally { panel.Close(); }
+                CheckOverlayRegion(folder);
+                File.Delete(Path.Combine(folder, "error.txt"));
+            }
+            catch (Exception error)
+            {
+                File.WriteAllText(Path.Combine(folder, "error.txt"), error.ToString());
+                Environment.ExitCode = 1;
+            }
+            finally { validationApp.Shutdown(); }
+        };
+        validationApp.Run();
+    }
+
+    private static void CheckCaptureIndicator(OverlayWindow panel)
+    {
+        if (panel.HeaderCaptureErrorDot.Visibility != Visibility.Collapsed)
+            throw new InvalidOperationException("Capture error indicator must be hidden when the panel opens.");
+        var color = System.Windows.Media.Colors.Gray;
+        var recording = new ReplayStatus(true, 8, 8, 1, 240, 0, 0, null);
+        var recovering = recording with { Recovering = true };
+        panel.RenderCaptureIndicator(recovering, true, color);
+        if (panel.HeaderCaptureErrorDot.Visibility != Visibility.Visible || panel.HeaderCaptureErrorDot.Opacity != 1 ||
+            panel.CaptureStatusText.Text != Rewind.Preview.Localization.Text("Message.RecordingInterruptedRecovering"))
+            throw new InvalidOperationException("While recovering, the panel must show capture interruption instead of an audio warning.");
+        panel.RenderCaptureIndicator(recovering, true, color, advanceBlink: true);
+        if (panel.HeaderCaptureErrorDot.Opacity != 0)
+            throw new InvalidOperationException("Capture error indicator must blink off on the next tick.");
+        panel.RenderCaptureIndicator(recording with { Running = false, Error = "Video capture failure" }, false, color);
+        panel.RenderCaptureIndicator(null, false, color, advanceBlink: true);
+        if (panel.HeaderCaptureErrorDot.Opacity != 1 || panel.CaptureStatusText.Text != Rewind.Preview.Localization.Text("Message.RecordingInterrupted") ||
+            panel.CaptureFailureText.Text != "Video capture failure")
+            throw new InvalidOperationException("An interrupted session must retain the indicator and failure reason.");
+        panel.RenderCaptureIndicator(recording, false, color);
+        if (panel.HeaderCaptureErrorDot.Visibility != Visibility.Collapsed || panel.CaptureFailureText.Visibility != Visibility.Collapsed ||
+            panel.CaptureStatusText.Text != Rewind.Preview.Localization.Text("Message.Recording9d0a624f"))
+            throw new InvalidOperationException("Resumed recording must clear the error indicator and failure message.");
+    }
+
+    private static void CheckOverlayRegion(string folder)
+    {
+        var window = new Window { WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false };
+        nint handle = new WindowInteropHelper(window).EnsureHandle();
+        nint region = CreateRectRgn(0, 0, 0, 0);
+        try
+        {
+            foreach (double scale in OverlayRegionScales)
+            {
+                PanelBounds sidebar = PanelGeometry.ForMonitor(0, 0, 2560, 1440, scale, false);
+                PanelBounds player = PanelGeometry.PlayerSurfaceBounds(2560, 1440, scale);
+                OverlayWindowRegion.Apply(handle, sidebar.Width, 1440, player);
+                if (GetWindowRgn(handle, region) != 3 ||
+                    !PtInRegion(region, sidebar.Width / 2, 720) || !PtInRegion(region, player.Left + player.Width / 2, 720) ||
+                    PtInRegion(region, 1600, 10) || PtInRegion(region, 1600, 1430) ||
+                    PtInRegion(region, sidebar.Width + 2, 720) || PtInRegion(region, 2559, 720))
+                    throw new InvalidOperationException("Window region must keep sidebar and player visible while leaving gaps transparent.");
+            }
+            OverlayWindowRegion.Apply(handle, 520, 1440, null);
+            if (GetWindowRgn(handle, region) != 0 || IsWindowVisible(handle))
+                throw new InvalidOperationException("Compact mode must reset the window region without showing the test window.");
+            File.WriteAllText(Path.Combine(folder, "region.json"), JsonSerializer.Serialize(new
+            {
+                verified = VerifiedOverlayRegionChecks,
+                shown = false,
+            }));
+        }
+        finally { _ = DeleteObject(region); window.Close(); }
+    }
+
     private static void CheckCaptureValidation(string root, string language)
     {
         string directory = Path.Combine(root, "validate-" + language);
         Directory.CreateDirectory(directory);
         new LanguagePreferencesFile(Path.Combine(directory, "language.json")).Save(language);
-        var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "Rewind.exe"))
+        var start = new ProcessStartInfo(Environment.ProcessPath!)
         { UseShellExecute = false, CreateNoWindow = true };
         start.ArgumentList.Add("--validate"); start.ArgumentList.Add(directory);
         using Process child = Process.Start(start) ?? throw new InvalidOperationException("Could not start capture validation.");
@@ -128,7 +218,7 @@ internal static class Program
 
     private static void CheckSystemDefaults()
     {
-        foreach (var (culture, expected) in new[] { ("ru-RU", "ru"), ("en-GB", "en"), ("ja-JP", "en") })
+        foreach (var (culture, expected) in SystemDefaultLanguageCases)
         {
             var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
             start.ArgumentList.Add("--default-language"); start.ArgumentList.Add(culture); start.ArgumentList.Add(expected);
@@ -141,10 +231,15 @@ internal static class Program
 
     [DllImport("kernel32.dll")] private static extern ushort GetThreadUILanguage();
     [DllImport("kernel32.dll")] private static extern ushort GetUserDefaultUILanguage();
-    [DllImport("user32.dll")] private static extern bool RegisterHotKey(nint window, int id, uint modifiers, uint key);
-    [DllImport("user32.dll")] private static extern bool UnregisterHotKey(nint window, int id);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool RegisterHotKey(nint window, int id, uint modifiers, uint key);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool UnregisterHotKey(nint window, int id);
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern nint GetWindowLongPtr(nint handle, int index);
+    [DllImport("gdi32.dll")] private static extern nint CreateRectRgn(int left, int top, int right, int bottom);
+    [DllImport("gdi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool PtInRegion(nint region, int x, int y);
+    [DllImport("gdi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool DeleteObject(nint region);
+    [DllImport("user32.dll")] private static extern int GetWindowRgn(nint window, nint region);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool IsWindowVisible(nint window);
 
     private static void CheckSetupLanguage(string root, bool preserveExisting)
     {
@@ -156,11 +251,9 @@ internal static class Program
         if (preserveExisting) new LanguagePreferencesFile(Path.Combine(data, "language.json")).Save("ru");
         string defaults = Path.Combine(fixture, "defaults.txt");
         File.WriteAllLines(defaults, [install, data, replays]);
-        var constructor = typeof(SetupWindow).GetConstructor(BindingFlags.Instance | BindingFlags.NonPublic, null, [typeof(string), typeof(string)], null)
-            ?? throw new InvalidOperationException("Setup window constructor was not found.");
         string? previousNoActivate = Environment.GetEnvironmentVariable("REWIND_TEST_NO_ACTIVATE");
         Environment.SetEnvironmentVariable("REWIND_TEST_NO_ACTIVATE", "1");
-        var window = (Window)constructor.Invoke([Environment.ProcessPath!, defaults]);
+        var window = new SetupWindow(Environment.ProcessPath!, defaults);
         try
         {
             if (window.ShowActivated) throw new InvalidOperationException("Setup inspection must not change the foreground window.");

@@ -40,7 +40,7 @@ public partial class OverlayWindow
         RenderHotkeys();
     }
 
-    private void RegisterHotkeys(nint handle)
+    internal void RegisterHotkeys(nint handle)
     {
         _hotkeyHandle = handle;
         foreach (HotkeyAction action in Enum.GetValues<HotkeyAction>())
@@ -85,6 +85,31 @@ public partial class OverlayWindow
         CancelReplayDurationSelection();
         foreach (var registration in _activeHotkeys.Values) ReleaseChord(registration);
         _activeHotkeys.Clear(); _hotkeyHandle = 0;
+    }
+
+    private void EmergencyReleaseHotkeys()
+    {
+        try
+        {
+            LowLevelKeyboardHook? durationHook = Interlocked.Exchange(ref _replayDurationHook, null);
+            durationHook?.Dispose();
+        }
+        catch { }
+
+        try
+        {
+            nint handle = _hotkeyHandle;
+            foreach (var registration in _activeHotkeys.Values.ToArray())
+            {
+                try
+                {
+                    if (registration.Watcher is not null) registration.Watcher.Dispose();
+                    else if (handle != 0) Native.UnregisterHotKey(handle, registration.Id);
+                }
+                catch { }
+            }
+        }
+        catch { }
     }
 
     private void SetHotkeyError(HotkeyAction action, Win32Exception error, HotkeyChord? attempted = null)
@@ -173,6 +198,13 @@ public partial class OverlayWindow
         if (_libraryVisible) CloseLibrary();
         if (SettingsView.Visibility != Visibility.Visible) OnSettings(this, new RoutedEventArgs());
         return true;
+    }
+
+    private void CancelAllHotkeyCaptures()
+    {
+        foreach (HotkeyAction action in Enum.GetValues<HotkeyAction>())
+            EditorFor(action).CancelCapture();
+        CancelPlayerKeyCapture();
     }
 
     private void CancelPlayerKeyCapture()

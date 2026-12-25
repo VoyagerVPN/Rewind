@@ -25,7 +25,7 @@ public partial class OverlayWindow
         catch (Exception failure) { _telemetry.Event("action-toast-error", new { failure.Message }); }
     }
 
-    private void ShowLocalizedActionToast(string key, string titleKey, Func<string> detail, SymbolRegular symbol, string? file = null,
+    internal void ShowLocalizedActionToast(string key, string titleKey, Func<string> detail, SymbolRegular symbol, string? file = null,
         bool error = false, bool persistent = false, IReadOnlyList<nint>? recordingMonitors = null)
     {
         string Title() => Localization.Text(titleKey);
@@ -38,11 +38,16 @@ public partial class OverlayWindow
         return Native.GetMonitorInfo(monitor, ref info);
     }
 
-    private void OpenToastFile(string file)
+    private async void OpenToastFile(string file)
     {
-        try { ExplorerSelection.SelectFile(file); HideOverlay(restoreFocus: false); }
+        try
+        {
+            await ExplorerSelection.SelectFileAsync(file);
+            if (!_closing) HideOverlay(restoreFocus: false);
+        }
         catch (Exception error)
         {
+            if (_closing) return;
             SetCaptureMessage(() => Localization.Text("Message.CouldNotShowReplay") + error.Message);
             ShowLocalizedActionToast("file-error", "Message.CouldNotShowReplaycde3da3b", () => error.Message, SymbolRegular.ErrorCircle24, error: true);
             _telemetry.Event("notification-open-error", new { error.Message });

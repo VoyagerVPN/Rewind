@@ -7,9 +7,6 @@
         WindowStyle="None" ResizeMode="NoResize" Background="#1C1C1C" Foreground="#EBEBE8"
         FontFamily="Segoe UI" FontSize="14" UseLayoutRounding="True"
         SnapsToDevicePixels="True" Closing="OnClosing">
-    <Window.Resources>
-        <ResourceDictionary Source="RewindTheme.xaml"/>
-    </Window.Resources>
 
     <Border BorderBrush="{StaticResource Line}" BorderThickness="1" Background="{StaticResource Surface}">
         <Grid>
@@ -36,7 +33,9 @@
 
             <Grid Grid.Row="1" Margin="24,20">
                 <StackPanel x:Name="Options">
-                    <TextBlock Text="{DynamicResource Setup.Heading}" FontSize="22" FontWeight="SemiBold" Margin="0,0,0,17"/>
+                    <TextBlock x:Name="HeadingText" Text="{DynamicResource Setup.Heading}" FontSize="22" FontWeight="SemiBold" Margin="0,0,0,10"/>
+                    <TextBlock x:Name="UpdateHintText" Text="{DynamicResource Setup.UpdateHint}" Foreground="{StaticResource Muted}"
+                               TextWrapping="Wrap" Margin="0,0,0,14" Visibility="Collapsed"/>
                     <TextBlock Text="{DynamicResource Setup.Language}" Foreground="{StaticResource Muted}" Margin="0,0,0,6"/>
                     <ComboBox x:Name="LanguagePicker" Margin="0,0,0,12" MinHeight="36" SelectionChanged="OnLanguageChanged"
                               AutomationProperties.Name="{DynamicResource Setup.Language}">
@@ -48,7 +47,8 @@
                     <DockPanel Margin="0,0,0,12">
                         <Button DockPanel.Dock="Right" Margin="8,0,0,0" MinWidth="88" Content="{DynamicResource Setup.Browse}"
                                 AutomationProperties.Name="{DynamicResource Setup.BrowseProgram}" Click="OnBrowseInstall"/>
-                        <TextBox x:Name="InstallDirectory" MinHeight="36" AutomationProperties.Name="{DynamicResource Setup.ProgramFolder}"/>
+                        <TextBox x:Name="InstallDirectory" MinHeight="36" TextChanged="OnInstallDirectoryChanged"
+                                 AutomationProperties.Name="{DynamicResource Setup.ProgramFolder}"/>
                     </DockPanel>
 
                     <TextBlock Text="{DynamicResource Setup.DataFolder}" Foreground="{StaticResource Muted}" Margin="0,0,0,6"/>
@@ -69,7 +69,7 @@
                 </StackPanel>
 
                 <StackPanel x:Name="Complete" Visibility="Collapsed" VerticalAlignment="Center">
-                    <TextBlock Text="{DynamicResource Setup.Installed}" FontSize="24" FontWeight="SemiBold"/>
+                    <TextBlock x:Name="CompleteHeadingText" Text="{DynamicResource Setup.Installed}" FontSize="24" FontWeight="SemiBold"/>
                     <TextBlock Text="{DynamicResource Setup.StartMenu}" Foreground="{StaticResource Muted}" Margin="0,8,0,16"/>
                     <TextBlock x:Name="InstalledLocation" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
                 </StackPanel>
@@ -84,6 +84,8 @@
                     </Grid.ColumnDefinitions>
                     <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
                         <TextBlock x:Name="Status" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+                        <Button x:Name="ChooseFfmpegButton" Content="{DynamicResource Setup.ChooseFfmpegFolder}"
+                                HorizontalAlignment="Left" Margin="0,8,0,0" Visibility="Collapsed" Click="OnChooseFfmpegFolder"/>
                         <ProgressBar x:Name="Progress" Height="3" Margin="0,8,0,0" Visibility="Collapsed"/>
                     </StackPanel>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">

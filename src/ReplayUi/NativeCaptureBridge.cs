@@ -1,8 +1,10 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 
 namespace Rewind.Preview;
@@ -10,11 +12,16 @@ namespace Rewind.Preview;
 // Через pipe проходят только сжатые пакеты с исходными временными метками.
 internal sealed class NativeCaptureBridge : IAsyncDisposable
 {
+    private const long MaxLogBytes = 2 * 1024 * 1024;
     private static readonly TimeSpan RecoveryLimit = TimeSpan.FromMinutes(1);
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
     private readonly NamedPipeServerStream _pipe;
     private readonly CancellationTokenSource _cancel = new();
+    private readonly SemaphoreSlim _logGate = new(1, 1);
     private readonly Task _task;
     private readonly object _gate = new();
+    private StreamWriter? _logWriter;
+    private long _logBytes;
     private Process? _process;
     private volatile bool _stopping;
     private volatile bool _recovering;
@@ -78,35 +85,58 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
                     using Process process = CaptureProcesses.Start(System.IO.Path.Combine(AppContext.BaseDirectory, "capture", "Rewind.CaptureWorker.exe"),
                         [current.AdapterIndex.ToString(), current.OutputIndex.ToString(), profile.Fps.ToString(), width.ToString(), height.ToString(),
                         Environment.ProcessId.ToString(), epoch.ToString(CultureInfo.InvariantCulture)]);
-                    lock (_gate) { _process = process; if (_stopping) process.StandardInput.Close(); }
+                    lock (_gate)
+                    {
+                        _process = process;
+                        if (_stopping) TryCloseInput(process);
+                    }
+                    await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "worker-started", utc = DateTimeOffset.UtcNow, pid = process.Id, epochQpc100ns = epoch }));
                     Task errors = ReadErrorsAsync(process, log);
                     try
                     {
                         Stream video = process.StandardOutput.BaseStream;
                         if (outage is null || await ResumePipeAsync(process, video, current, RecoveryLimit - outage.Elapsed))
                             await video.CopyToAsync(_pipe, 256 * 1024, _cancel.Token);
-                        else if (!process.HasExited)
-                            process.Kill(entireProcessTree: true);
+                        else
+                            CaptureProcesses.TryKill(process);
                         await process.WaitForExitAsync(_cancel.Token);
                         await errors;
                     }
                     finally
                     {
                         lock (_gate) _process = null;
-                        if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
-                        await errors;
+                        CaptureProcesses.TryKill(process);
+                        try { await process.WaitForExitAsync(); }
+                        catch (Exception exitError) when (exitError is Win32Exception or InvalidOperationException or ObjectDisposedException) { }
+                        try { await errors; }
+                        catch (Exception) { }
                     }
                     if (_stopping) break;
                     if (outage is null || !_recovering && Stopwatch.GetElapsedTime(launched) >= TimeSpan.FromSeconds(10))
                     { outage = Stopwatch.StartNew(); restarts = 0; }
                     _recovering = true;
-                    await WriteLogAsync(log, $"worker-exit={process.ExitCode}");
+                    await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "worker-exited", utc = DateTimeOffset.UtcNow, pid = process.Id, exitCode = process.ExitCode, restarts }));
                 }
             }
             catch (Exception error) when (_stopping && error is OperationCanceledException or IOException or ObjectDisposedException) { }
-            catch (Exception error) { Volatile.Write(ref _error, Localization.Text("Message.VideoCaptureError") + error.Message); }
-            finally { _pipe.Dispose(); }
+            catch (Exception error)
+            {
+                await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "bridge-failed", utc = DateTimeOffset.UtcNow, error = error.ToString() }));
+                Volatile.Write(ref _error, Localization.Text("Message.VideoCaptureError") + error.Message);
+            }
+            finally
+            {
+                await CloseLogWriterAsync();
+                _pipe.Dispose();
+            }
         });
+    }
+
+    private static void TryCloseInput(Process? process)
+    {
+        if (process is null) return;
+        try { process.StandardInput.Close(); }
+        catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { }
     }
 
     private async Task<bool> ResumePipeAsync(Process process, Stream video, CaptureMonitor monitor, TimeSpan remaining)
@@ -119,8 +149,13 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
         catch (TimeoutException)
         {
             // Чтение stdout может ждать драйвер. Завершение worker разблокирует его даже без отмены I/O.
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
-            await read;
+            CaptureProcesses.TryKill(process);
+            try { await read; }
+            catch (Exception error) when (error is IOException or ObjectDisposedException || (error is OperationCanceledException && _cancel.IsCancellationRequested)) { }
+            return false;
+        }
+        catch (IOException)
+        {
             return false;
         }
         if (bytes == 0) return false;
@@ -136,10 +171,17 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
         {
             if (line.StartsWith("{\"capture\":\"started\"", StringComparison.Ordinal) && double.IsNaN(FirstFrameSeconds))
             {
-                using JsonDocument started = JsonDocument.Parse(line);
-                Volatile.Write(ref _firstFrameSeconds, started.RootElement.GetProperty("seconds").GetDouble());
+                try
+                {
+                    using JsonDocument started = JsonDocument.Parse(line);
+                    if (started.RootElement.TryGetProperty("seconds", out JsonElement secondsElement) && secondsElement.TryGetDouble(out double seconds))
+                        Volatile.Write(ref _firstFrameSeconds, seconds);
+                }
+                catch (JsonException) { }
             }
             if (line.Length > 2000) line = line[..2000];
+            if (line.StartsWith("capture-error:", StringComparison.Ordinal))
+                await WriteLogAsync(log, JsonSerializer.Serialize(new { @event = "worker-error", utc = DateTimeOffset.UtcNow, pid = process.Id, message = line }));
             await WriteLogAsync(log, line);
         }
     }
@@ -147,17 +189,56 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
     private async Task WriteLogAsync(string log, string line)
     {
         // Даже при отказе диска продолжаем дренировать stderr, иначе worker блокируется на fprintf.
+        await _logGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (File.Exists(log) && new FileInfo(log).Length > 2 * 1024 * 1024) File.Move(log, log + ".previous", overwrite: true);
-            await File.AppendAllTextAsync(log, line + "\n");
+            int lineBytes = Utf8NoBom.GetByteCount(line) + 1;
+            if (_logWriter is not null && _logBytes + lineBytes > MaxLogBytes)
+            {
+                _logWriter.Dispose();
+                _logWriter = null;
+                _logBytes = 0;
+                File.Move(log, log + ".previous", overwrite: true);
+            }
+            if (_logWriter is null)
+            {
+                if (File.Exists(log) && new FileInfo(log).Length > MaxLogBytes)
+                    File.Move(log, log + ".previous", overwrite: true);
+                var stream = new FileStream(log, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 4096, useAsync: true);
+                _logBytes = stream.Length;
+                _logWriter = new StreamWriter(stream, Utf8NoBom) { AutoFlush = true, NewLine = "\n" };
+            }
+            await _logWriter.WriteLineAsync(line).ConfigureAwait(false);
+            _logBytes += lineBytes;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
+            _logWriter?.Dispose();
+            _logWriter = null;
+            _logBytes = 0;
             string warning = Localization.Text("Message.CouldNotWriteVideoCaptureDiagnostics") + log + ": " + error.Message;
             if (Interlocked.CompareExchange(ref _logWarning, warning, null) is null)
                 try { _diagnosticWarning?.Invoke(warning); }
                 catch (Exception) { /* Ошибка уведомления тоже не должна останавливать видеопоток. */ }
+        }
+        finally
+        {
+            _logGate.Release();
+        }
+    }
+
+    private async Task CloseLogWriterAsync()
+    {
+        await _logGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _logWriter?.Dispose();
+            _logWriter = null;
+            _logBytes = 0;
+        }
+        finally
+        {
+            _logGate.Release();
         }
     }
 
@@ -167,7 +248,7 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
         bool cancelUnstarted;
         lock (_gate)
         {
-            try { _process?.StandardInput.Close(); } catch (IOException) { }
+            TryCloseInput(_process);
             cancelUnstarted = _process is null && !_task.IsCompleted;
         }
         // До запуска worker нет кадров для сброса: сразу отменяем ожидание pipe.
@@ -176,13 +257,17 @@ internal sealed class NativeCaptureBridge : IAsyncDisposable
         catch (TimeoutException)
         {
             _cancel.Cancel(); _pipe.Dispose();
-            lock (_gate) { if (_process is { HasExited: false } process) process.Kill(entireProcessTree: true); }
+            Process? running;
+            lock (_gate) running = _process;
+            CaptureProcesses.TryKill(running);
             await _task;
         }
     }
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        await StopAsync(); _cancel.Dispose();
+        await StopAsync();
+        _logGate.Dispose();
+        _cancel.Dispose();
     }
 }

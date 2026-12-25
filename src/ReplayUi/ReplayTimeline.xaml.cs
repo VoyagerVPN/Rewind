@@ -9,25 +9,28 @@ namespace Rewind.Preview;
 
 public partial class ReplayTimeline : UserControl
 {
+    private static readonly SolidColorBrush MutedBrush = CreateFrozenBrush(Color.FromRgb(150, 150, 150));
+    private static readonly SolidColorBrush MarkerFillBrush = CreateFrozenBrush(Color.FromRgb(28, 28, 28));
     private ReplayIntervals? _model;
     public event EventHandler? Changed;
     public ReplayTimeline() { InitializeComponent(); }
     public void SetModel(ReplayIntervals model) { _model = model; Redraw(); }
     private void OnSizeChanged(object sender, SizeChangedEventArgs args) => Redraw();
+    private static SolidColorBrush CreateFrozenBrush(Color color) { var brush = new SolidColorBrush(color); brush.Freeze(); return brush; }
 
     public void Redraw()
     {
         Ruler.Children.Clear();
         if (_model is null || Ruler.ActualWidth < 40) return;
         double length = Ruler.ActualWidth - 40;
-        Brush muted = new SolidColorBrush(Color.FromRgb(150, 150, 150));
-        Ruler.Children.Add(new Line { X1 = 20, X2 = 20 + length, Y1 = 20, Y2 = 20, Stroke = muted, StrokeThickness = 2 });
+        var markerTemplate = (ControlTemplate)FindResource("MarkerTemplate");
+        Ruler.Children.Add(new Line { X1 = 20, X2 = 20 + length, Y1 = 20, Y2 = 20, Stroke = MutedBrush, StrokeThickness = 2 });
         var laneEnds = new List<double>();
         foreach (int seconds in _model.ActiveMarkers)
         {
             bool primary = seconds == _model.DefaultSeconds;
             double x = 20 + seconds / (double)_model.MaximumSeconds * length;
-            var label = new TextBlock { Text = ReplayIntervals.Format(seconds), Foreground = primary ? Brushes.White : muted,
+            var label = new TextBlock { Text = ReplayIntervals.Format(seconds), Foreground = primary ? Brushes.White : MutedBrush,
                 FontSize = 12, FontWeight = primary ? FontWeights.SemiBold : FontWeights.Normal, IsHitTestVisible = false };
             label.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             double left = Math.Clamp(x - label.DesiredSize.Width / 2, 0, Ruler.ActualWidth - label.DesiredSize.Width);
@@ -36,15 +39,9 @@ public partial class ReplayTimeline : UserControl
             laneEnds[lane] = left + label.DesiredSize.Width;
             double labelY = 38 + lane * 23;
             Canvas.SetLeft(label, left); Canvas.SetTop(label, labelY); Ruler.Children.Add(label);
-            var leader = new Line { X1 = x, X2 = x, Y1 = 29, Y2 = labelY - 2, Stroke = muted, StrokeThickness = 1, Opacity = .4, IsHitTestVisible = false };
+            var leader = new Line { X1 = x, X2 = x, Y1 = 29, Y2 = labelY - 2, Stroke = MutedBrush, StrokeThickness = 1, Opacity = .4, IsHitTestVisible = false };
             Ruler.Children.Add(leader);
-            var template = new ControlTemplate(typeof(Thumb));
-            var dot = new FrameworkElementFactory(typeof(Ellipse));
-            dot.SetValue(FrameworkElement.WidthProperty, 13.0); dot.SetValue(FrameworkElement.HeightProperty, 13.0);
-            dot.SetValue(Shape.StrokeProperty, Brushes.White); dot.SetValue(Shape.StrokeThicknessProperty, 1.5);
-            dot.SetValue(Shape.FillProperty, primary ? Brushes.White : new SolidColorBrush(Color.FromRgb(28, 28, 28)));
-            template.VisualTree = dot;
-            var thumb = new Thumb { Style = null, Template = template, Width = 28, Height = 28, Cursor = Cursors.SizeWE,
+            var thumb = new Thumb { Style = null, Template = markerTemplate, Background = primary ? Brushes.White : MarkerFillBrush, Width = 28, Height = 28, Cursor = Cursors.SizeWE,
                 Focusable = true, ToolTip = ReplayIntervals.Format(seconds) + Localization.Text("Message.Drag15SecondSteps") };
             System.Windows.Automation.AutomationProperties.SetName(thumb, Localization.Text("Message.Marker") + ReplayIntervals.Format(seconds));
             double startX = x;
@@ -97,9 +94,9 @@ public partial class ReplayTimeline : UserControl
         }
         double bottom = 38 + Math.Max(1, laneEnds.Count) * 23;
         Ruler.Height = bottom + 24;
-        var zero = new TextBlock { Text = "0:00", Foreground = muted, FontSize = 11, IsHitTestVisible = false };
+        var zero = new TextBlock { Text = "0:00", Foreground = MutedBrush, FontSize = 11, IsHitTestVisible = false };
         Canvas.SetTop(zero, bottom); Ruler.Children.Add(zero);
-        var endLabel = new TextBlock { Text = ReplayIntervals.Format(_model.MaximumSeconds), Foreground = muted, FontSize = 11, IsHitTestVisible = false };
+        var endLabel = new TextBlock { Text = ReplayIntervals.Format(_model.MaximumSeconds), Foreground = MutedBrush, FontSize = 11, IsHitTestVisible = false };
         Canvas.SetRight(endLabel, 0); Canvas.SetTop(endLabel, bottom); Ruler.Children.Add(endLabel);
     }
 

@@ -47,7 +47,7 @@ public partial class OverlayWindow
                 bool storageChanged = _captureSettings?.StorageRoot != settings.StorageRoot;
                 _settingsFile.Save(settings);
                 _captureSettings = settings;
-                if (storageChanged) { LoadSavedReplays(settings.StorageRoot); RenderClipCards(); }
+                if (storageChanged) { _ = LoadSavedReplaysAsync(settings.StorageRoot); RenderClipCards(); }
             }
             _pendingAutoSettings = null; _failedAutoSettings = null; _settingsSaveError = null;
         }

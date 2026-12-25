@@ -62,8 +62,8 @@ public partial class OverlayWindow
         SettingsScroll.Visibility = section == "storage" ? Visibility.Collapsed : Visibility.Visible;
         HotkeysSettings.Visibility = section == "hotkeys" ? Visibility.Visible : Visibility.Collapsed;
         CaptureSettingsFields.Visibility = section == "hotkeys" ? Visibility.Collapsed : Visibility.Visible;
-        PanelHotkey.CancelCapture(); SaveHotkey.CancelCapture(); SaveAllHotkey.CancelCapture();
-        CancelPlayerKeyCapture();
+        CancelAllHotkeyCaptures();
+        if (section == "replay") RefreshAutostartPresentation();
         if (section != "storage") _usageCancellation?.Cancel();
         QueueAudioMonitoring();
         if (section == "storage") _ = RefreshStorageUsageAsync();
@@ -76,7 +76,11 @@ public partial class OverlayWindow
         ShowSettingsSection((string)((RadioButton)sender).Tag);
     }
 
-    private async void OnGallery(object sender, RoutedEventArgs args) => await OpenLibraryAsync();
+    private async void OnGallery(object sender, RoutedEventArgs args)
+    {
+        try { await OpenLibraryAsync(); }
+        catch (Exception error) { _telemetry.Event("gallery-open-error", new { error.Message }); }
+    }
 
     private void UpdateIntervalLabels()
     {

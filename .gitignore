@@ -1,4 +1,7 @@
 /.cache/
+/.temp/
+/.lab/
+/NVIDIA Corporation/
 /.tgrep/
 /.codex/
 /.socraticode.json

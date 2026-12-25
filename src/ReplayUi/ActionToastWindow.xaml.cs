@@ -23,6 +23,7 @@ internal sealed partial class ActionToastWindow : Window
 
     public ActionToastWindow(string key, nint monitor, Action<string> openFile)
     {
+        RewindThemeHelper.EnsureLoaded(Application.Current);
         InitializeComponent();
         NoticeKey = key; Monitor = monitor; _openFile = openFile;
         _expiry.Tick += (_, _) => Close();
@@ -81,6 +82,8 @@ internal sealed partial class ActionToastWindow : Window
     public int Place(int offset)
     {
         nint handle = new WindowInteropHelper(this).Handle;
+        if (handle == 0) handle = new WindowInteropHelper(this).EnsureHandle();
+        if (handle == 0 || !Native.IsWindow(handle)) return 0;
         var info = new Native.MonitorInfo { Size = Marshal.SizeOf<Native.MonitorInfo>() };
         if (!Native.GetMonitorInfo(Monitor, ref info))
         {
@@ -100,11 +103,13 @@ internal sealed partial class ActionToastWindow : Window
     private void UpdateNativeStyle()
     {
         nint handle = new WindowInteropHelper(this).Handle;
-        long style = GetWindowLongPtr(handle, -20).ToInt64();
+        if (handle == 0 || !Native.IsWindow(handle)) return;
+        long style = Native.GetWindowLongPtr(handle, -20).ToInt64();
         // Тост не активирует окно; некликабельные сообщения пропускают мышь в игру.
         style |= 0x08000000L | 0x80;
         style = _file is null ? style | 0x20 : style & ~0x20L;
-        SetWindowLongPtr(handle, -20, (nint)style);
+        Native.SetWindowLongPtr(handle, -20, (nint)style);
+        Native.SetWindowPos(handle, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020);
     }
 
     private void OnToastClick(object sender, RoutedEventArgs args)
@@ -112,9 +117,6 @@ internal sealed partial class ActionToastWindow : Window
         if (_file is not string file) return;
         Close(); _openFile(file);
     }
-
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern nint GetWindowLongPtr(nint window, int index);
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern nint SetWindowLongPtr(nint window, int index, nint value);
 }
 
 internal sealed class ActionToastPresenter(Action<string> openFile) : IDisposable
@@ -146,8 +148,15 @@ internal sealed class ActionToastPresenter(Action<string> openFile) : IDisposabl
             try
             {
                 window.Present(title, detail, symbol, file, error, persistent, titleProvider, detailProvider);
-                if (!window.IsVisible) window.Show();
+                bool newlyShown = !window.IsVisible;
+                if (newlyShown)
+                {
+                    window.Opacity = 0;
+                    _ = new WindowInteropHelper(window).EnsureHandle();
+                    window.Show();
+                }
                 Reposition();
+                if (newlyShown) window.Opacity = 1;
             }
             catch { window.Close(); throw; }
         }

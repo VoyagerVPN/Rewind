@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO;
+using System.Runtime.ExceptionServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -11,6 +13,7 @@ using System.Windows.Threading;
 
 namespace Rewind.Preview;
 
+[SuppressMessage("Design", "CA1001:Types that own disposable fields should be disposable", Justification = "Owned resources (_audio, _videoGate) are disposed during ClosePlayerAsync.")]
 public partial class ReplayPlayerView : UserControl
 {
     private readonly AudioMix _mix = new();
@@ -22,15 +25,21 @@ public partial class ReplayPlayerView : UserControl
     private PlaybackHealth? _currentHealth;
     private Task _healthWrite = Task.CompletedTask;
     private readonly UiTelemetry _telemetry;
+    private readonly string _diagnosticsDirectory;
     private readonly string _preferencesPath;
     private Button? _dismissedPopupTrigger;
     private sealed record PlayerPreferences(bool ShowTracksInPanel = false, int SeekStepSeconds = 5);
+    private sealed record AppearanceSnapshot(
+        string Language, string? PauseHotkey, bool RecoveredAutomatically, bool HasPlaybackError, bool AtEnd,
+        bool Playing, bool RestartingNative, bool Finding, bool Loading, bool Seeking, bool DeleteBusy,
+        bool RiskActive, bool HasClip, bool HasDuration, bool HasRecoveredStart);
+    private AppearanceSnapshot? _lastAppearance;
     private int _seekStepSeconds = 5;
     private readonly DispatcherTimer _positionTimer, _seekTimer;
     private readonly SemaphoreSlim _videoGate = new(1);
     private Clip? _clip, _deleteClip;
     private bool _playing, _updatingPosition, _ready, _disposed, _closingNative, _updatingMonitorClip, _nativeStarted;
-    private bool _seekPending, _seekQueued, _loading, _loadOperationActive, _atEnd, _deleteBusy, _resumeAfterCancel;
+    private bool _seekPending, _seekQueued, _loading, _loadOperationActive, _atEnd, _deleteBusy, _resumeAfterCancel, _confirmPermanentDelete, _mediaStoppedForDelete;
     private double _position, _seekTarget, _issuedTarget, _anchorPosition;
     private long _seekStamp, _anchorStamp, _loadStamp;
     private long _positionStamp;
@@ -46,6 +55,7 @@ public partial class ReplayPlayerView : UserControl
     private EventHandler<VideoTimeEventArgs>? _onTime;
     private Task? _closeTask;
     private Task? _recoveryTask;
+    private Task _releaseFailedMediaTask = Task.CompletedTask;
     private sealed record RiskRequest(Clip Clip, double Target, bool Resume, int Generation);
     private RiskRequest? _riskRequest;
     private Task? _nativeRecoveryTask;
@@ -76,6 +86,7 @@ public partial class ReplayPlayerView : UserControl
     internal ReplayPlayerView(UiTelemetry telemetry, string diagnostics, ReplayAudioOutput? audioOutput, bool headless = false)
     {
         InitializeComponent(); _telemetry = telemetry;
+        _diagnosticsDirectory = diagnostics;
         _preferencesPath = Path.Combine(diagnostics, "player-settings.json");
         PlayerPreferences preferences = new();
         try { if (File.Exists(_preferencesPath)) preferences = System.Text.Json.JsonSerializer.Deserialize<PlayerPreferences>(File.ReadAllText(_preferencesPath)) ?? preferences; }
@@ -92,7 +103,7 @@ public partial class ReplayPlayerView : UserControl
         _healthStore = new(Path.Combine(diagnostics, "library-cache", "playback-health"));
         _audio = new ReplayAudioStreams(audioOutput);
         _positionTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(100), DispatcherPriority.Background, (_, _) =>
-        { if (!_renderingPosition) UpdatePosition(); UpdateAppearance(); }, Dispatcher); _positionTimer.Stop();
+        { if (!_renderingPosition) UpdatePosition(); }, Dispatcher); _positionTimer.Stop();
         IsVisibleChanged += (_, _) => UpdatePositionRendering();
         _seekTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(90), DispatcherPriority.Background, (_, _) => IssueSeek(), Dispatcher); _seekTimer.Stop();
         PositionSlider.GotMouseCapture += (_, _) =>
@@ -131,6 +142,8 @@ public partial class ReplayPlayerView : UserControl
         SetHotkeys(_hotkeys);
         UpdateAppearance();
         RenderHealth();
+        if (DeleteConfirmation.Visibility == Visibility.Visible && _deleteClip is not null)
+            DeleteScopeText.Text = FormatDeleteScope(_deleteClip, _confirmPermanentDelete);
         if (_riskRequest is RiskRequest risk)
         {
             RiskTargetText.Text = Localization.Text("Message.SeekingTo") + Time(risk.Target);
@@ -160,7 +173,7 @@ public partial class ReplayPlayerView : UserControl
 
     private void ShowLoadingCore(Clip clip, double startSeconds)
     {
-        _resumeAfterCancel = false; DeletePopup.IsOpen = false; DeleteConfirmation.Visibility = Visibility.Collapsed; _deleteClip = null;
+        _resumeAfterCancel = false; _confirmPermanentDelete = false; _mediaStoppedForDelete = false; DeletePopup.IsOpen = false; DeleteConfirmation.Visibility = Visibility.Collapsed; _deleteClip = null;
         if (_clip?.Video != clip.Video) _currentHealth = null;
         _recoveryCancellation?.Cancel(); _clip = clip; _position = Math.Clamp(startSeconds, 0, Math.Max(0, clip.Duration));
         RenderHealth();
@@ -204,7 +217,7 @@ public partial class ReplayPlayerView : UserControl
         };
         _onEnded = (_, _) => Queue(() =>
         {
-            _playing = false; _atEnd = true; _seekPending = _seekQueued = false; _seekTimer.Stop();
+            _playing = false; _atEnd = true; _seekPending = _seekQueued = false; _seekTimer.Stop(); _positionTimer.Stop();
             double end = _clip?.Duration ?? 0;
             // Небольшой остаток после последней грубой метки времени доезжает до края плавно.
             if (end - _position > .25) _position = end;
@@ -229,6 +242,7 @@ public partial class ReplayPlayerView : UserControl
 
     public async Task LoadClipAsync(Clip clip, long startMilliseconds = 0, bool autoPlay = true, bool preferKnownStart = true, bool allowDamaged = false, bool isAutomaticRecovery = false)
     {
+        if (_disposed || _closingNative) return;
         if (_clip?.Video != clip.Video) _lastGoodPosition = 0;
         if (!isAutomaticRecovery) { _automaticRecoveryUsed = false; _recoveredAutomatically = false; }
         bool recoveryAttempt = HasPlaybackError && _clip?.Video == clip.Video;
@@ -281,31 +295,44 @@ public partial class ReplayPlayerView : UserControl
             double surfaceReadyMs = Stopwatch.GetElapsedTime(surfaceStamp).TotalMilliseconds;
             long preparationStamp = Stopwatch.GetTimestamp();
             double videoReadyMs = 0, audioStartMs = 0, audioReadyMs = 0;
+            using var preparationCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+            string videoCache = Path.Combine(_diagnosticsDirectory, "cache", "video");
             async Task PrepareVideoAsync()
             {
                 try
                 {
-                    await _video.OpenAsync(clip.Video, Video.SurfaceHandle, (long)(_position * 1000), _headless, cancellation.Token, allowDamaged || _softwareVideos.Contains(clip.Video), allowDamaged);
+                    await _video.OpenAsync(clip.Video, Video.SurfaceHandle, (long)(_position * 1000), _headless, preparationCancellation.Token,
+                        allowDamaged || _softwareVideos.Contains(clip.Video), allowDamaged, videoCache);
                     videoReadyMs = Stopwatch.GetElapsedTime(preparationStamp).TotalMilliseconds;
                 }
-                catch { cancellation.Cancel(); throw; }
+                catch { preparationCancellation.Cancel(); throw; }
             }
             async Task PrepareAudioAsync()
             {
                 audioStartMs = Stopwatch.GetElapsedTime(preparationStamp).TotalMilliseconds;
                 try
                 {
-                    await _audio.StartAsync(clip, _position, false, cancellation.Token);
+                    await _audio.StartAsync(clip, _position, false, preparationCancellation.Token);
                     audioReadyMs = Stopwatch.GetElapsedTime(preparationStamp).TotalMilliseconds;
                 }
-                catch { cancellation.Cancel(); throw; }
+                catch { preparationCancellation.Cancel(); throw; }
             }
-            // Оба потока готовятся на паузе; ошибка одного отменяет подготовку второго.
+            // Оба потока готовятся на паузе; ошибка одного отменяет подготовку второго, не маскируясь под внешнюю отмену.
             Task videoReady = PrepareVideoAsync();
             Task audioReady = PrepareAudioAsync();
             SystemSlider.IsEnabled = _audio.HasSource(0); DiscordSlider.IsEnabled = _audio.HasSource(1); MicrophoneSlider.IsEnabled = _audio.HasSource(2); ApplyVolumes();
             _positionTimer.Start(); RenderPosition(); UpdateAppearance();
-            await Task.WhenAll(videoReady, audioReady);
+            Task bothReady = Task.WhenAll(videoReady, audioReady);
+            try { await bothReady; }
+            catch
+            {
+                if (cancellation.IsCancellationRequested) throw;
+                Exception? realError = bothReady.Exception?.InnerExceptions.FirstOrDefault(error => error is not OperationCanceledException)
+                    ?? (audioReady.IsFaulted ? audioReady.Exception?.InnerException : null)
+                    ?? (videoReady.IsFaulted ? videoReady.Exception?.InnerException : null);
+                if (realError is not null) ExceptionDispatchInfo.Capture(realError).Throw();
+                throw;
+            }
             await _video.WaitUntilReadyAsync(cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             if (HasPlaybackError) throw new InvalidOperationException(_video.Error ?? Localization.Text("Message.TheVideoPlayerStoppedWithAnError"));
@@ -319,8 +346,6 @@ public partial class ReplayPlayerView : UserControl
             Anchor(_position);
             UpdatePosition();
             if (IsLoaded) await Dispatcher.InvokeAsync(UpdateLayout, DispatcherPriority.Render);
-            // После показа HWND подтверждаем кадр уже на видимой поверхности.
-            await _video.SeekAsync((long)(_position * 1000), cancellation.Token);
             if (autoPlay) { await _video.SetPauseAsync(false, cancellation.Token); _audio.Resume(); }
             else { _audio.Pause(); if (_nativeStarted) _video.SetPause(true); }
             _telemetry.Event("player-load-stages", new { clip.Video, videoReadyMs, audioStartMs, audioReadyMs, preparationMs = Stopwatch.GetElapsedTime(preparationStamp).TotalMilliseconds, autoPlay,
@@ -337,6 +362,7 @@ public partial class ReplayPlayerView : UserControl
             if (generation == _generation && HasPlaybackError && !_closingNative)
                 throw new InvalidOperationException(_video.Error ?? Localization.Text("Message.CouldNotPlayTheReplay"));
         }
+        catch (ObjectDisposedException) when (_disposed || _closingNative) { }
         catch (Exception error)
         {
             if (generation == _generation && !_closingNative)
@@ -346,7 +372,15 @@ public partial class ReplayPlayerView : UserControl
             }
             throw;
         }
-        finally { if (entered) _videoGate.Release(); if (ReferenceEquals(_loadCancellation, cancellation)) _loadCancellation = null; }
+        finally
+        {
+            if (entered)
+            {
+                try { _videoGate.Release(); }
+                catch (ObjectDisposedException) { }
+            }
+            if (ReferenceEquals(_loadCancellation, cancellation)) _loadCancellation = null;
+        }
     }
 
     private async Task WaitForVideoSurfaceAsync(CancellationToken cancellation)
@@ -386,6 +420,7 @@ public partial class ReplayPlayerView : UserControl
     {
         if (_disposed || _closingNative) return;
         UpdatePosition(); _playing = false; _audio.Pause(); if (_nativeStarted) _video.SetPause(true);
+        if (!_loading && !_seekPending) _positionTimer.Stop();
         MixerPopup.IsOpen = ActionsPopup.IsOpen = PlayerSettingsPopup.IsOpen = false; UpdateAppearance();
     }
     public void TogglePlayback()
@@ -406,7 +441,7 @@ public partial class ReplayPlayerView : UserControl
         if (_clip is null || !double.IsFinite(seconds) || _disposed || _closingNative || _loading) return;
         if (_riskRequest is not null) return;
         _automaticRecoveryUsed = false;
-        double target = Math.Clamp(seconds, 0, Math.Max(0, _clip.Duration - 1 / Math.Max(1, _clip.Fps)));
+        double target = Math.Clamp(seconds, 0, Math.Max(0, _clip.Duration - FrameStepSeconds()));
         double start = PlaybackStart;
         if (target < start)
         {
@@ -443,6 +478,7 @@ public partial class ReplayPlayerView : UserControl
         int generation = _generation;
         double target = _issuedTarget;
         _seekTimer.Stop();
+        UpdatePositionTimer();
         _telemetry.Event("player-seek-issued", new { target = _issuedTarget });
         try
         {
@@ -500,6 +536,7 @@ public partial class ReplayPlayerView : UserControl
         _seekPending = false;
         if (_seekQueued) { IssueSeek(force: true); return; }
         _position = _seekTarget; Anchor(_seekTarget);
+        UpdatePositionTimer();
         if (!PositionSlider.IsMouseCaptured) SyncAudio(_position);
         _telemetry.Event("player-seek-resolved", new { target = _seekTarget, seconds });
     }
@@ -575,6 +612,12 @@ public partial class ReplayPlayerView : UserControl
         if (render) CompositionTarget.Rendering += OnPositionRendering;
         else CompositionTarget.Rendering -= OnPositionRendering;
     }
+    private void UpdatePositionTimer()
+    {
+        bool active = !_disposed && !_closingNative && (_loading || (_playing && !_atEnd) || _seekPending);
+        if (active) { if (!_positionTimer.IsEnabled) _positionTimer.Start(); }
+        else { if (_positionTimer.IsEnabled) _positionTimer.Stop(); }
+    }
     private void RenderPosition()
     {
         if (_clip is null) return;
@@ -582,11 +625,18 @@ public partial class ReplayPlayerView : UserControl
         _updatingPosition = true; if (!PositionSlider.IsMouseCaptured) PositionSlider.Value = _position; _updatingPosition = false;
         TimeText.Text = $"{Time(_position)} / {Time(_clip.Duration)}";
     }
-    private static string Time(double seconds) => TimeSpan.FromSeconds(Math.Max(0, seconds)).ToString(seconds >= 3600 ? @"h\:mm\:ss" : @"m\:ss");
+    private static string Time(double seconds) => TimeSpan.FromSeconds(Math.Max(0, seconds)).ToString(seconds >= 3600 ? @"h\:mm\:ss" : @"m\:ss", CultureInfo.InvariantCulture);
     private void UpdateAppearance()
     {
         UpdatePositionRendering();
+        UpdatePositionTimer();
         if (PlayerStateText is null) return;
+        var snapshot = new AppearanceSnapshot(
+            Localization.Language, _hotkeys.Pause?.Label, _recoveredAutomatically, HasPlaybackError, _atEnd,
+            _playing, _restartingNative, _finding, _loading, _seekQueued || _seekPending || _synchronizingAudio,
+            _deleteBusy, _riskRequest is not null, _clip is not null, _clip is { Duration: > 0 }, PlaybackStart > 0);
+        if (snapshot == _lastAppearance) return;
+        _lastAppearance = snapshot;
         RecoveryNotice.Visibility = _recoveredAutomatically ? Visibility.Visible : Visibility.Collapsed;
         PlayGlyph.Symbol = HasPlaybackError || _atEnd ? Wpf.Ui.Controls.SymbolRegular.ArrowClockwise24 : _playing ? Wpf.Ui.Controls.SymbolRegular.Pause24 : Wpf.Ui.Controls.SymbolRegular.Play24;
         string playbackAction = HasPlaybackError ? Localization.Text("Message.Retry") : _atEnd ? Localization.Text("Message.FromStart") : _playing ? Localization.Text("Ui.Pause") : Localization.Text("Message.Play");
@@ -600,7 +650,8 @@ public partial class ReplayPlayerView : UserControl
         GoToStartButton.IsEnabled = PlayButton.IsEnabled;
         SeekBackwardButton.IsEnabled = SeekForwardButton.IsEnabled = PlayButton.IsEnabled;
         GoToStartButton.ToolTip = PlaybackStart > 0 ? Localization.Text("Message.GoToStartOfAvailableSegment") : Localization.Text("Ui.GoToStartOfVideo");
-        ActionsButton.IsEnabled = DeleteClipButton.IsEnabled = ShowClipInExplorerButton.IsEnabled = !_loading && !_deleteBusy && _clip is not null;
+        ActionsButton.IsEnabled = ShowClipInExplorerButton.IsEnabled = !_loading && !_deleteBusy && _clip is not null;
+        DeleteClipButton.IsEnabled = ActionsButton.IsEnabled && !_finding;
     }
     private void OnSeek(object sender, RoutedPropertyChangedEventArgs<double> args) { if (!_updatingPosition) SeekTo(args.NewValue, allowUnavailableStart: _timelineGestureActive); }
     private void OnPlay(object sender, RoutedEventArgs args) { Focus(); TogglePlayback(); }
@@ -641,13 +692,24 @@ public partial class ReplayPlayerView : UserControl
     }
     private void SavePlayerPreferences()
     {
+        string? temporary = null;
         try
         {
-            string temporary = _preferencesPath + ".tmp";
+            if (Path.GetDirectoryName(_preferencesPath) is { Length: > 0 } directory) Directory.CreateDirectory(directory);
+            temporary = _preferencesPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             File.WriteAllText(temporary, System.Text.Json.JsonSerializer.Serialize(new PlayerPreferences(PanelTracksToggle.IsChecked == true, _seekStepSeconds)));
             File.Move(temporary, _preferencesPath, overwrite: true);
+            temporary = null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { _telemetry.Event("player-settings-write-error", new { error.Message }); }
+        finally
+        {
+            if (temporary is not null)
+            {
+                try { if (File.Exists(temporary)) File.Delete(temporary); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            }
+        }
     }
     private void OnActionsOpened(object? sender, EventArgs args) => ShowClipInExplorerButton.Focus();
     private void OnActionsKeyDown(object sender, KeyEventArgs args)
@@ -656,26 +718,37 @@ public partial class ReplayPlayerView : UserControl
         else if (args.Key is Key.Up or Key.Down && Keyboard.FocusedElement is UIElement focused)
         { focused.MoveFocus(new TraversalRequest(args.Key == Key.Up ? FocusNavigationDirection.Previous : FocusNavigationDirection.Next)); args.Handled = true; }
     }
-    private void OnShowInExplorer(object sender, RoutedEventArgs args)
+    private async void OnShowInExplorer(object sender, RoutedEventArgs args)
     {
         ActionsPopup.IsOpen = false;
-        if (_clip is null) return;
+        if (_clip is not Clip clip) return;
         try
         {
-            ExplorerSelection.SelectFile(_clip.Video);
-            ExplorerOpened?.Invoke(this, EventArgs.Empty);
+            await ExplorerSelection.SelectFileAsync(clip.Video);
+            if (!_disposed && !_closingNative) ExplorerOpened?.Invoke(this, EventArgs.Empty);
         }
         catch (Exception error) { _telemetry.Event("player-explorer-error", new { error.Message }); }
     }
     private void OnClosePlayer(object sender, RoutedEventArgs args) => CloseRequested?.Invoke(this, EventArgs.Empty);
 
+    private static string FormatDeleteScope(Clip clip, bool permanent)
+    {
+        string otherScreens = clip.Screens is { Length: > 1 } ? Localization.Text("Message.TheOtherScreensWillRemain") : "";
+        if (!permanent) return otherScreens;
+        string warning = Localization.Text("Message.ClipCannotBeMovedToRecycleBinDeletePermanently");
+        return string.IsNullOrEmpty(otherScreens) ? warning : warning + "\n" + otherScreens;
+    }
+
     private void OnDeleteClip(object sender, RoutedEventArgs args)
     {
-        if (_clip is null || _loading || _deleteBusy) return;
+        if (_clip is null || _loading || _deleteBusy || _finding) return;
         ActionsPopup.IsOpen = false;
-        _deleteClip = _clip; _resumeAfterCancel = _playing; PausePlayback();
+        _deleteClip = _clip; _resumeAfterCancel = _playing; _confirmPermanentDelete = false; _mediaStoppedForDelete = false;
+        PausePlayback();
+        DeleteTitleText.SetResourceReference(TextBlock.TextProperty, "Ui.DeleteClip0d16ea49");
+        ConfirmDeleteLabel.SetResourceReference(TextBlock.TextProperty, "Ui.Delete");
         DeleteFilenameText.Text = Path.GetFileName(_clip.Video);
-        DeleteScopeText.Text = _clip.Screens is { Length: > 1 } ? Localization.Text("Message.TheOtherScreensWillRemain") : "";
+        DeleteScopeText.Text = FormatDeleteScope(_clip, permanent: false);
         DeleteConfirmation.Visibility = Visibility.Visible;
         DeletePopup.IsOpen = true;
     }
@@ -691,23 +764,105 @@ public partial class ReplayPlayerView : UserControl
     private void DismissDelete()
     {
         if (_deleteBusy) return;
-        bool resume = _resumeAfterCancel; _resumeAfterCancel = false;
+        bool resume = _resumeAfterCancel; bool reload = _mediaStoppedForDelete; Clip? clip = _clip;
+        _resumeAfterCancel = false; _confirmPermanentDelete = false; _mediaStoppedForDelete = false;
         _deleteClip = null; DeleteConfirmation.Visibility = Visibility.Collapsed;
-        if (resume && !_closingNative && !_disposed && !_loading && !HasPlaybackError && !_playing) TogglePlayback();
+        if (reload && clip is not null && !_closingNative && !_disposed && !_loading && !HasPlaybackError)
+            _ = ReloadAfterCancelledDeleteAsync(clip, _position, resume);
+        else if (resume && !_closingNative && !_disposed && !_loading && !HasPlaybackError && !_playing)
+            TogglePlayback();
+    }
+    private async Task ReloadAfterCancelledDeleteAsync(Clip clip, double position, bool autoPlay)
+    {
+        try { await LoadClipAsync(clip, (long)(position * 1000), autoPlay); }
+        catch (Exception error) { ShowError(error.Message, rememberFailure: false); }
     }
     private async void OnConfirmDelete(object sender, RoutedEventArgs args)
     {
-        Clip? selected = _deleteClip; if (selected is null || _deleteBusy) return;
+        Clip? selected = _deleteClip; if (selected is null || _deleteBusy || _finding || _closingNative || _disposed) return;
+        _recoveryCancellation?.Cancel();
         _deleteBusy = true; ConfirmDeleteButton.IsEnabled = CancelDeleteButton.IsEnabled = false; UpdateAppearance();
+        bool keepForPermanentConfirm = false;
         try
         {
-            await _videoGate.WaitAsync();
-            try { await StopMediaAsync(); } finally { _videoGate.Release(); }
-            await ReplayClipDeletion.RecycleAsync(selected.Video);
-            _clip = null; _resumeAfterCancel = false; DeletePopup.IsOpen = false; DeleteConfirmation.Visibility = Visibility.Collapsed; ClipDeleted?.Invoke(this, new(selected.Video));
+            long? fileBytes = null; DateTime? fileModifiedUtc = null;
+            try
+            {
+                var info = new FileInfo(selected.Video);
+                if (info.Exists) { fileBytes = info.Length; fileModifiedUtc = info.LastWriteTimeUtc; }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+
+            bool gateEntered = false;
+            try
+            {
+                await _videoGate.WaitAsync();
+                gateEntered = true;
+                if (_closingNative || _disposed) return;
+                if (!_mediaStoppedForDelete)
+                {
+                    await StopMediaAsync();
+                    _mediaStoppedForDelete = true;
+                }
+            }
+            catch (ObjectDisposedException) when (_closingNative || _disposed) { return; }
+            finally
+            {
+                if (gateEntered)
+                {
+                    try { _videoGate.Release(); }
+                    catch (ObjectDisposedException) { }
+                }
+            }
+
+            if (!_confirmPermanentDelete)
+            {
+                ClipRecycleResult result = await ReplayClipDeletion.RecycleAsync(selected.Video);
+                if (result == ClipRecycleResult.RequiresPermanentDeleteConfirmation)
+                {
+                    keepForPermanentConfirm = true;
+                    _confirmPermanentDelete = true;
+                    DeleteTitleText.SetResourceReference(TextBlock.TextProperty, "Ui.DeleteClipPermanently");
+                    DeleteScopeText.Text = FormatDeleteScope(selected, permanent: true);
+                    ConfirmDeleteLabel.SetResourceReference(TextBlock.TextProperty, "Ui.DeletePermanently");
+                    DeleteConfirmation.Visibility = Visibility.Visible;
+                    DeletePopup.IsOpen = true;
+                    CancelDeleteButton.Focus();
+                    return;
+                }
+            }
+            else
+            {
+                await ReplayClipDeletion.DeletePermanentlyAsync(selected.Video);
+            }
+
+            if (fileBytes is long bytes && fileModifiedUtc is DateTime modifiedUtc)
+            {
+                string libraryCache = Path.Combine(_diagnosticsDirectory, "library-cache");
+                _ = Task.Run(() =>
+                {
+                    ReplayLibraryIndex.TryDeleteClipCache(libraryCache, selected.Video, bytes, modifiedUtc);
+                    _healthStore.TryDeleteEntry(selected.Video, bytes, modifiedUtc);
+                });
+            }
+            _clip = null; _confirmPermanentDelete = false; _mediaStoppedForDelete = false; _resumeAfterCancel = false;
+            DeletePopup.IsOpen = false; DeleteConfirmation.Visibility = Visibility.Collapsed;
+            ClipDeleted?.Invoke(this, new(selected.Video));
         }
-        catch (Exception error) { _telemetry.Event("player-delete-error", new { error = error.ToString() }); _resumeAfterCancel = false; DeletePopup.IsOpen = false; DeleteConfirmation.Visibility = Visibility.Collapsed; ShowError(error.Message); }
-        finally { _deleteBusy = false; _deleteClip = null; ConfirmDeleteButton.IsEnabled = CancelDeleteButton.IsEnabled = true; UpdateAppearance(); }
+        catch (Exception error)
+        {
+            _telemetry.Event("player-delete-error", new { error = error.ToString() });
+            _confirmPermanentDelete = false; _mediaStoppedForDelete = false; _resumeAfterCancel = false;
+            DeletePopup.IsOpen = false; DeleteConfirmation.Visibility = Visibility.Collapsed;
+            ShowError(error.Message);
+        }
+        finally
+        {
+            _deleteBusy = false;
+            if (!keepForPermanentConfirm) _deleteClip = null;
+            ConfirmDeleteButton.IsEnabled = CancelDeleteButton.IsEnabled = true;
+            UpdateAppearance();
+        }
     }
 
     private void OnKeyDown(object sender, KeyEventArgs args)
@@ -725,12 +880,17 @@ public partial class ReplayPlayerView : UserControl
         }
         args.Handled = true;
     }
+    private double FrameStepSeconds()
+    {
+        double fps = _clip?.Fps ?? 30;
+        return 1 / Math.Max(1, double.IsFinite(fps) ? fps : 30);
+    }
     public bool HandleShortcut(HotkeyChord chord)
     {
         if (_riskRequest is not null || DeletePopup.IsOpen) return false;
         if (chord == _hotkeys.Pause) TogglePlayback();
-        else if (chord == _hotkeys.PreviousFrame) { PausePlayback(); SeekBy(-1 / (_clip?.Fps ?? 30)); }
-        else if (chord == _hotkeys.NextFrame) { PausePlayback(); SeekBy(1 / (_clip?.Fps ?? 30)); }
+        else if (chord == _hotkeys.PreviousFrame) { PausePlayback(); SeekBy(-FrameStepSeconds()); }
+        else if (chord == _hotkeys.NextFrame) { PausePlayback(); SeekBy(FrameStepSeconds()); }
         else if (chord == _hotkeys.Backward && !MixerPopup.IsOpen) SeekBy(-_seekStepSeconds);
         else if (chord == _hotkeys.Forward && !MixerPopup.IsOpen) SeekBy(_seekStepSeconds);
         else if (chord == _hotkeys.GoToStart) SeekTo(PlaybackStart, allowUnavailableStart: false);
@@ -738,8 +898,8 @@ public partial class ReplayPlayerView : UserControl
         else return false;
         return true;
     }
-    private void OnPreviousFrame(object sender, RoutedEventArgs args) { PausePlayback(); SeekBy(-1 / (_clip?.Fps ?? 30)); }
-    private void OnNextFrame(object sender, RoutedEventArgs args) { PausePlayback(); SeekBy(1 / (_clip?.Fps ?? 30)); }
+    private void OnPreviousFrame(object sender, RoutedEventArgs args) { PausePlayback(); SeekBy(-FrameStepSeconds()); }
+    private void OnNextFrame(object sender, RoutedEventArgs args) { PausePlayback(); SeekBy(FrameStepSeconds()); }
     private void OnSeekBackward(object sender, RoutedEventArgs args) => SeekBy(-_seekStepSeconds);
     private void OnSeekForward(object sender, RoutedEventArgs args) => SeekBy(_seekStepSeconds);
     public void SetAudioVolume(int source, double volume)
@@ -759,14 +919,14 @@ public partial class ReplayPlayerView : UserControl
     {
         if (_disposed || _closingNative) return;
         _riskRequest = null; RiskConfirmation.Visibility = Visibility.Collapsed;
-        _resumeAfterCancel = false; DeletePopup.IsOpen = false; DeleteConfirmation.Visibility = Visibility.Collapsed;
+        _resumeAfterCancel = false; _confirmPermanentDelete = false; _mediaStoppedForDelete = false; DeletePopup.IsOpen = false; DeleteConfirmation.Visibility = Visibility.Collapsed;
         PlaybackErrorTitle.SetResourceReference(TextBlock.TextProperty, "Ui.PlaybackStopped");
         _recoveredAutomatically = false;
         if (rememberFailure) _ = RememberHealthAsync(_currentHealth, [_position]);
         _loadCancellation?.Cancel();
         _loading = false; _loadOperationActive = false; _playing = false; _nativeStarted = false; _seekPending = _seekQueued = false;
         ++_audioSyncVersion; _synchronizingAudio = false; _audio.Pause(); _positionTimer.Stop(); _seekTimer.Stop();
-        _ = ReleaseFailedMediaAsync();
+        _releaseFailedMediaTask = ReleaseFailedMediaAsync(_releaseFailedMediaTask);
         Video.Visibility = Visibility.Hidden; LoadingOverlay.Visibility = Visibility.Collapsed;
         PlaybackError.Text = message; PlaybackErrorPanel.Visibility = Visibility.Visible; RenderPosition(); UpdateAppearance(); _telemetry.Event("player-error", new { message });
     }
@@ -847,7 +1007,7 @@ public partial class ReplayPlayerView : UserControl
         }
     }
     private void OnCancelRecovery(object sender, RoutedEventArgs args) => _recoveryCancellation?.Cancel();
-    private Task RememberHealthAsync(PlaybackHealth? health, IReadOnlyList<double> failures, double? recoveredStart = null, string failureKind = "unavailable-at-position", bool invalidateKnownStart = true)
+    private Task RememberHealthAsync(PlaybackHealth? health, List<double> failures, double? recoveredStart = null, string failureKind = "unavailable-at-position", bool invalidateKnownStart = true)
     {
         if (health is null) return Task.CompletedTask;
         if (_currentHealth?.Key == health.Key)
@@ -878,12 +1038,27 @@ public partial class ReplayPlayerView : UserControl
         PlaybackHealthIcon.Visibility = _currentHealth is { Issues.Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
         PlaybackHealthIcon.ToolTip = RiskRibbon.Description;
     }
-    private async Task ReleaseFailedMediaAsync()
+    private async Task ReleaseFailedMediaAsync(Task previous)
     {
-        await _videoGate.WaitAsync();
-        try { if (HasPlaybackError && !_closingNative) await StopMediaAsync(); }
+        await previous;
+        if (_disposed || _closingNative) return;
+        bool entered = false;
+        try
+        {
+            await _videoGate.WaitAsync();
+            entered = true;
+            if (HasPlaybackError && !_closingNative && !_disposed) await StopMediaAsync();
+        }
+        catch (ObjectDisposedException) when (_disposed || _closingNative) { }
         catch (Exception error) { _telemetry.Event("player-release-error", new { error.Message }); }
-        finally { _videoGate.Release(); }
+        finally
+        {
+            if (entered)
+            {
+                try { _videoGate.Release(); }
+                catch (ObjectDisposedException) { }
+            }
+        }
     }
     public Task ClosePlayerAsync() => _closeTask ??= CloseCoreAsync();
     private async Task CloseCoreAsync()
@@ -892,9 +1067,10 @@ public partial class ReplayPlayerView : UserControl
         _closingNative = true; ++_generation; _loadCancellation?.Cancel(); _recoveryCancellation?.Cancel(); _positionTimer.Stop(); _seekTimer.Stop(); MixerPopup.IsOpen = ActionsPopup.IsOpen = PlayerSettingsPopup.IsOpen = false;
         UpdatePositionRendering();
         _riskRequest = null; RiskConfirmation.Visibility = Visibility.Collapsed;
-        _resumeAfterCancel = false; DeletePopup.IsOpen = false; DeleteConfirmation.Visibility = Visibility.Collapsed;
+        _resumeAfterCancel = false; _confirmPermanentDelete = false; _mediaStoppedForDelete = false; DeletePopup.IsOpen = false; DeleteConfirmation.Visibility = Visibility.Collapsed;
         if (_recoveryTask is Task recovery) await recovery;
         if (_nativeRecoveryTask is Task nativeRecovery) await nativeRecovery;
+        await _releaseFailedMediaTask;
         await _healthWrite;
         await _videoGate.WaitAsync();
         double preparedMs = closeTimer.Elapsed.TotalMilliseconds;
@@ -908,7 +1084,9 @@ public partial class ReplayPlayerView : UserControl
                 try { _audio.Dispose(); }
                 finally
                 {
-                    _disposed = true; _videoGate.Release();
+                    _disposed = true;
+                    _videoGate.Release();
+                    _videoGate.Dispose();
                     _telemetry.Event("player-close-stages", new { preparedMs, stoppedMs, surfaceMs, totalMs = closeTimer.Elapsed.TotalMilliseconds });
                 }
             }

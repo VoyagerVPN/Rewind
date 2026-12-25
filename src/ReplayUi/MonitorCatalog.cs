@@ -45,7 +45,9 @@ public static class MonitorCatalog
                             string name = found ? ReadEdidName(identity) ?? device.Description : desc.DeviceName;
                             var info = new Native.MonitorInfo { Size = Marshal.SizeOf<Native.MonitorInfo>() };
                             bool primary = Native.GetMonitorInfo(desc.Monitor, ref info) && (info.Flags & 1) != 0;
-                            int scale = GetScaleFactorForMonitor(desc.Monitor, out int factor) == 0 ? factor : 100;
+                            int scale = GetDpiForMonitor(desc.Monitor, 0, out uint dpiX, out _) == 0 && dpiX > 0
+                                ? (int)Math.Round(dpiX * 100.0 / 96.0)
+                                : 100;
                             result.Add(new CaptureMonitor(desc.DeviceName, name, (int)adapterIndex, (int)outputIndex,
                                 desc.Desktop.Left, desc.Desktop.Top, desc.Desktop.Right - desc.Desktop.Left,
                                 desc.Desktop.Bottom - desc.Desktop.Top, scale, primary, desc.Monitor.ToInt64(), identity));
@@ -108,5 +110,5 @@ public static class MonitorCatalog
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool EnumDisplayDevices(string deviceName, uint index, ref DisplayDevice device, uint flags);
     [DllImport("shcore.dll")]
-    private static extern int GetScaleFactorForMonitor(nint monitor, out int scale);
+    private static extern int GetDpiForMonitor(nint monitor, int dpiType, out uint dpiX, out uint dpiY);
 }

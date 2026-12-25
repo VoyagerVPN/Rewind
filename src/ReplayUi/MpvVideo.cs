@@ -49,6 +49,7 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
 
     public async Task OpenAsync(string file, double startSeconds, CancellationToken cancellation)
     {
+        ThrowIfUnavailable();
         using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _lifetime.Token);
         await _operation.WaitAsync(linked.Token);
         try
@@ -97,6 +98,7 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
 
     private async Task SeekCoreAsync(double seconds, long request, CancellationToken cancellation)
     {
+        ThrowIfUnavailable(requireOpen: true);
         using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _lifetime.Token);
         await _operation.WaitAsync(linked.Token);
         try
@@ -116,6 +118,7 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
                 // не освобождает сериализатор до собственного command reply + restart.
                 await CommandAsync(["seek", seconds.ToString("R", CultureInfo.InvariantCulture), "absolute+exact"], _lifetime.Token);
                 await ready.WaitAsync(_lifetime.Token);
+                lock (_sync) _ended = false;
                 SetEvidence("absolute+exact seek; MPV_EVENT_SEEK → MPV_EVENT_PLAYBACK_RESTART; API restart complete, presentation checked externally");
             }
             finally { ClearRestartWait(); }
@@ -127,6 +130,7 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
 
     public async Task PlayAsync(CancellationToken cancellation)
     {
+        ThrowIfUnavailable(requireOpen: true);
         using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _lifetime.Token);
         await _operation.WaitAsync(linked.Token);
         try
@@ -134,7 +138,7 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
             ThrowIfUnavailable(requireOpen: true);
             lock (_sync)
             {
-                if (_ended) throw new InvalidOperationException("mpv reached EOF; seek before playing.");
+                if (_ended) throw new EndOfStreamException("mpv reached EOF; seek before playing.");
             }
             await CommandAsync(["set", "pause", "no"], linked.Token);
             while (true)
@@ -151,6 +155,7 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
                 if (!await QueryFlagAsync("core-idle", linked.Token)) break;
                 await changed.WaitAsync(linked.Token);
             }
+            lock (_sync) _ended = false;
             SetEvidence("unpause command acknowledged; fresh core-idle=false after completed PLAYBACK_RESTART; playback core active, presentation checked externally");
         }
         catch (Exception error) { RecordOperationFailure(error); throw; }
@@ -171,10 +176,31 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
     public async Task PauseAsync(bool paused, CancellationToken cancellation)
     {
         if (!paused) { await PlayAsync(cancellation); return; }
-        await CommandAsync(["set", "pause", "yes"], cancellation);
+        ThrowIfUnavailable(requireOpen: true);
+        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _lifetime.Token);
+        await _operation.WaitAsync(linked.Token);
+        try
+        {
+            ThrowIfUnavailable(requireOpen: true);
+            await CommandAsync(["set", "pause", "yes"], linked.Token);
+        }
+        catch (Exception error) { RecordOperationFailure(error); throw; }
+        finally { _operation.Release(); }
     }
+
     public async Task SaveFrameAsync(string file, CancellationToken cancellation)
-        => await CommandAsync(["screenshot-to-file", file, "video"], cancellation);
+    {
+        ThrowIfUnavailable(requireOpen: true);
+        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, _lifetime.Token);
+        await _operation.WaitAsync(linked.Token);
+        try
+        {
+            ThrowIfUnavailable(requireOpen: true);
+            await CommandAsync(["screenshot-to-file", file, "video"], linked.Token);
+        }
+        catch (Exception error) { RecordOperationFailure(error); throw; }
+        finally { _operation.Release(); }
+    }
 
     private void Initialize(nint surface)
     {
@@ -187,7 +213,13 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
 
     private void InitializeCore(nint surface)
     {
-        string dll = Environment.GetEnvironmentVariable("REWIND_MPV_DLL") ?? Environment.GetEnvironmentVariable("REWIND_LAB_MPV_DLL") ?? Path.Combine(AppContext.BaseDirectory, "mpv", "libmpv-2.dll");
+#if DEBUG
+        string? envDll = Environment.GetEnvironmentVariable("REWIND_MPV_DLL");
+        if (string.IsNullOrWhiteSpace(envDll)) envDll = Environment.GetEnvironmentVariable("REWIND_LAB_MPV_DLL");
+        string dll = !string.IsNullOrWhiteSpace(envDll) ? envDll : Path.Combine(AppContext.BaseDirectory, "mpv", "libmpv-2.dll");
+#else
+        string dll = Path.Combine(AppContext.BaseDirectory, "mpv", "libmpv-2.dll");
+#endif
         if (!Path.IsPathFullyQualified(dll) || !File.Exists(dll)) throw new FileNotFoundException(Localization.Text("Message.TheMpvVideoPlayerLibraryWasNotFound"), dll);
         string cache = Path.Combine(Path.GetFullPath(cacheRoot), "mpv");
         Directory.CreateDirectory(cache);
@@ -218,7 +250,8 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
             api.Check(api.Observe(handle, 4, "frame-drop-count", 4), "observe frame-drop-count");
             api.Check(api.Observe(handle, 5, "decoder-frame-drop-count", 4), "observe decoder-frame-drop-count");
             lock (_sync) { _api = api; _handle = handle; }
-            _events = Task.Factory.StartNew(EventLoop, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            CancellationToken lifetimeToken = _lifetime.Token;
+            _events = Task.Factory.StartNew(() => EventLoop(lifetimeToken), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }
         catch { api.Destroy(handle); api.Dispose(); throw; }
     }
@@ -274,11 +307,11 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
         finally { lock (_sync) _commands.Remove(id); }
     }
 
-    private void EventLoop()
+    private void EventLoop(CancellationToken lifetimeToken)
     {
         try
         {
-            while (!_lifetime.IsCancellationRequested)
+            while (!lifetimeToken.IsCancellationRequested)
             {
                 MpvEvent current = Marshal.PtrToStructure<MpvEvent>(_api!.WaitEvent(_handle, -1));
                 lock (_sync)
@@ -359,9 +392,10 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
     {
         lock (_sync)
         {
-            // Нативный seek имеет собственную обработку отмены и удерживает сериализатор.
-            // Здесь остаются ошибки загрузки, Play и собственно нативных переходов.
-            if (!_disposed) FailLocked(error);
+            if (_disposed || error is OperationCanceledException) return;
+            // Нормальное достижение конца файла не является фатальным сбоем декодера.
+            if (error is EndOfStreamException) { _ended = true; return; }
+            FailLocked(error);
         }
     }
 
@@ -407,7 +441,12 @@ public sealed class MpvVideo(nint surface, string cacheRoot, bool software = fal
                 await Task.Run(() => { if (handle != 0) api.Destroy(handle); api.Dispose(); });
             }
         }
-        finally { _operation.Release(); }
+        finally
+        {
+            _operation.Release();
+            _operation.Dispose();
+            _lifetime.Dispose();
+        }
     }
 
     // ABI: https://github.com/mpv-player/mpv/blob/master/include/mpv/client.h

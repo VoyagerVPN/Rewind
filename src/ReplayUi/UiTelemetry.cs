@@ -8,10 +8,16 @@ namespace Rewind.Preview;
 
 public sealed class UiTelemetry : IDisposable
 {
+    private const int MaxSessionLogs = 10;
+    private const int FlushBatchLines = 16;
+    private static readonly TimeSpan FlushInterval = TimeSpan.FromMilliseconds(500);
+    private static readonly JsonSerializerOptions IndentedJsonOptions = new() { WriteIndented = true };
+
     private readonly Dispatcher _dispatcher;
     private readonly Func<bool> _visible;
     private readonly string _directory;
     private readonly object _gate = new();
+    private readonly object _timerGate = new();
     private readonly List<double> _openings = [];
     private sealed class ProbeLane(DispatcherPriority priority, string eventName)
     {
@@ -25,28 +31,94 @@ public sealed class UiTelemetry : IDisposable
     private readonly Timer _timer;
     private readonly Channel<string> _events = Channel.CreateBounded<string>(new BoundedChannelOptions(512) { FullMode = BoundedChannelFullMode.DropOldest });
     private readonly Task _writer;
-    private bool _disposed;
+    private volatile bool _probesEnabled;
+    private volatile bool _disposed;
 
     public UiTelemetry(Dispatcher dispatcher, string directory, Func<bool> visible)
     {
         _dispatcher = dispatcher;
         _directory = directory;
         _visible = visible;
-        Directory.CreateDirectory(directory);
         string events = Path.Combine(directory, $"session-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.jsonl");
-        _writer = Task.Run(async () =>
-        {
-            await using var output = new StreamWriter(new FileStream(events, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 16384, useAsync: true));
-            await foreach (string line in _events.Reader.ReadAllAsync()) { await output.WriteLineAsync(line); await output.FlushAsync(); }
-        });
-        _timer = new Timer(_ => Probe(), null, 0, 100);
+        _writer = Task.Run(() => WriteLoopAsync(directory, events));
+
+        bool initialVisible = false;
+        try { initialVisible = _dispatcher.CheckAccess() && _visible(); }
+        catch (InvalidOperationException) { }
+        _probesEnabled = initialVisible;
+        _timer = new Timer(_ => Probe(), null, initialVisible ? 0 : Timeout.Infinite, initialVisible ? 100 : Timeout.Infinite);
         Event("session", new { processId = Environment.ProcessId, processorCount = Environment.ProcessorCount,
             build = AppVersion.RuntimeInfo(), arguments = Environment.GetCommandLineArgs() });
     }
 
-    private void Probe()
+    private async Task WriteLoopAsync(string directory, string eventsPath)
+    {
+        try
+        {
+            Directory.CreateDirectory(directory);
+            PruneOldSessionLogs(directory, MaxSessionLogs - 1);
+            await using var output = new StreamWriter(new FileStream(eventsPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 16384, useAsync: true));
+            int pendingLines = 0;
+            long lastFlush = Stopwatch.GetTimestamp();
+            while (await _events.Reader.WaitToReadAsync().ConfigureAwait(false))
+            {
+                while (_events.Reader.TryRead(out string? line))
+                {
+                    await output.WriteLineAsync(line).ConfigureAwait(false);
+                    pendingLines++;
+                    if (pendingLines >= FlushBatchLines || Stopwatch.GetElapsedTime(lastFlush) >= FlushInterval)
+                    {
+                        await output.FlushAsync().ConfigureAwait(false);
+                        pendingLines = 0;
+                        lastFlush = Stopwatch.GetTimestamp();
+                    }
+                }
+                if (pendingLines > 0 && Stopwatch.GetElapsedTime(lastFlush) >= FlushInterval)
+                {
+                    await output.FlushAsync().ConfigureAwait(false);
+                    pendingLines = 0;
+                    lastFlush = Stopwatch.GetTimestamp();
+                }
+            }
+            if (pendingLines > 0) await output.FlushAsync().ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Trace.TraceWarning("UiTelemetry writer stopped: {0}", error.Message);
+        }
+    }
+
+    private static void PruneOldSessionLogs(string directory, int keepExisting)
+    {
+        try
+        {
+            FileInfo[] files = new DirectoryInfo(directory).GetFiles("session-*.jsonl");
+            if (files.Length <= keepExisting) return;
+            foreach (FileInfo obsolete in files.OrderByDescending(file => file.LastWriteTimeUtc).Skip(keepExisting))
+            {
+                try { obsolete.Delete(); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
+    public void SetVisible(bool visible)
     {
         if (_disposed) return;
+        bool previous = _probesEnabled;
+        _probesEnabled = visible;
+        if (visible == previous) return;
+        lock (_timerGate)
+        {
+            if (_disposed) return;
+            _timer.Change(visible ? 0 : Timeout.Infinite, visible ? 100 : Timeout.Infinite);
+        }
+    }
+
+    private void Probe()
+    {
+        if (_disposed || !_probesEnabled) return;
         QueueProbe(_background);
         QueueProbe(_input);
     }
@@ -56,18 +128,25 @@ public sealed class UiTelemetry : IDisposable
         // Голодание фоновой очереди не должно подавлять независимую проверку ввода.
         if (Interlocked.Exchange(ref lane.Pending, 1) != 0) return;
         long start = Stopwatch.GetTimestamp();
-        _dispatcher.BeginInvoke(lane.Priority, () =>
+        try
         {
-            double delay = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-            bool visible = _visible();
-            lock (_gate)
+            _dispatcher.BeginInvoke(lane.Priority, () =>
             {
-                lane.Samples.Enqueue((delay, visible));
-                while (lane.Samples.Count > 2048) lane.Samples.Dequeue();
-            }
+                double delay = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                bool visible = _visible();
+                lock (_gate)
+                {
+                    lane.Samples.Enqueue((delay, visible));
+                    while (lane.Samples.Count > 2048) lane.Samples.Dequeue();
+                }
+                Interlocked.Exchange(ref lane.Pending, 0);
+                if (delay > 30) Event(lane.EventName, new { milliseconds = delay, visible, priority = lane.Priority.ToString() });
+            });
+        }
+        catch (Exception error) when (error is TaskCanceledException or InvalidOperationException)
+        {
             Interlocked.Exchange(ref lane.Pending, 0);
-            if (delay > 30) Event(lane.EventName, new { milliseconds = delay, visible, priority = lane.Priority.ToString() });
-        });
+        }
     }
 
     public void Opening(double milliseconds)
@@ -96,9 +175,11 @@ public sealed class UiTelemetry : IDisposable
         lock (_gate)
         {
             double[] visible = _background.Samples.Where(item => item.Visible).Select(item => item.Delay).ToArray();
-            return $"Открытие → кадр WPF: {Percentile(_openings, 0.5):F1} мс (медиана, {_openings.Count})\n" +
-                $"Фоновая очередь UI: p95 {Percentile(visible, 0.95):F1} мс · max {visible.DefaultIfEmpty().Max():F1} мс\n" +
-                "Это отправка кадра, а не время появления на мониторе.";
+            return Localization.Format("Telemetry.Summary",
+                Percentile(_openings, 0.5),
+                _openings.Count,
+                Percentile(visible, 0.95),
+                visible.DefaultIfEmpty().Max());
         }
     }
     public async Task<string> SnapshotAsync()
@@ -112,8 +193,9 @@ public sealed class UiTelemetry : IDisposable
                 delays = _background.Samples.Select(item => new { milliseconds = item.Delay, visible = item.Visible }).ToArray(),
                 inputDelays = _input.Samples.Select(item => new { milliseconds = item.Delay, visible = item.Visible }).ToArray() };
         }
+        Directory.CreateDirectory(_directory);
         string path = Path.Combine(_directory, $"metrics-{DateTime.UtcNow:yyyyMMdd-HHmmss-fff}.json");
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true }));
+        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(snapshot, IndentedJsonOptions));
         Event("snapshot", new { file = Path.GetFileName(path) });
         return path;
     }
@@ -124,6 +206,15 @@ public sealed class UiTelemetry : IDisposable
     }
     public void Dispose()
     {
-        _disposed = true; _timer.Dispose(); _events.Writer.TryComplete(); _writer.GetAwaiter().GetResult();
+        lock (_timerGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _probesEnabled = false;
+            _timer.Dispose();
+        }
+        _events.Writer.TryComplete();
+        try { _writer.Wait(TimeSpan.FromSeconds(2)); }
+        catch (AggregateException) { }
     }
 }

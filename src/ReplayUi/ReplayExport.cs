@@ -25,10 +25,23 @@ internal static class ReplayExport
             throw new ArgumentException(Localization.Text("Message.ExportRequiresCompletedSegmentsAndAPositiveDuration"));
         var timer = System.Diagnostics.Stopwatch.StartNew();
         string json = await CaptureProcesses.RunAsync(CaptureProcesses.Ffprobe,
-            ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=start_time", "-of", "json", segments[0].Path], TimeSpan.FromSeconds(15), cancellation);
-        using JsonDocument probe = JsonDocument.Parse(json);
-        double firstVideo = double.Parse(probe.RootElement.GetProperty("streams")[0].GetProperty("start_time").GetString()!, CultureInfo.InvariantCulture);
-        if (!double.IsFinite(firstVideo)) throw new InvalidDataException(Localization.Text("Message.TheFirstVideoFrameTimestampIsUnavailable"));
+            ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=start_time", "-of", "json", segments[0].Path], TimeSpan.FromSeconds(15), cancellation: cancellation);
+        double firstVideo;
+        try
+        {
+            using JsonDocument probe = JsonDocument.Parse(json);
+            if (!probe.RootElement.TryGetProperty("streams", out JsonElement streams) ||
+                streams.ValueKind != JsonValueKind.Array || streams.GetArrayLength() == 0 ||
+                !streams[0].TryGetProperty("start_time", out JsonElement startTime) ||
+                startTime.GetString() is not string startText ||
+                !double.TryParse(startText, NumberStyles.Float, CultureInfo.InvariantCulture, out firstVideo) ||
+                !double.IsFinite(firstVideo))
+                throw new InvalidDataException(Localization.Text("Message.TheFirstVideoFrameTimestampIsUnavailable"));
+        }
+        catch (JsonException error)
+        {
+            throw new InvalidDataException(Localization.Text("Message.TheFirstVideoFrameTimestampIsUnavailable"), error);
+        }
         var arguments = new List<string> { "-hide_banner", "-v", "error", "-nostdin", "-y", "-copyts", "-itsoffset", (-firstVideo).ToString("F9", CultureInfo.InvariantCulture),
             // При 1440p120 стандартные 5 МБ заканчиваются до определения параметров тихой AAC-дорожки.
             "-probesize", "33554432", "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-t", request.Seconds.ToString("F9", CultureInfo.InvariantCulture),
@@ -43,7 +56,7 @@ internal static class ReplayExport
         {
             // Общая шкала TS проходит через stdin без склейки по округлённым длительностям и без декодирования.
             await CaptureProcesses.RunAsync(CaptureProcesses.Ffmpeg,
-                arguments.Concat(["-moov_size", reserve.ToString(CultureInfo.InvariantCulture), destination]), TimeSpan.FromMinutes(3), cancellation, inputFiles: files);
+                arguments.Concat(["-moov_size", reserve.ToString(CultureInfo.InvariantCulture), destination]), TimeSpan.FromMinutes(3), inputFiles: files, cancellation: cancellation);
         }
         catch (InvalidOperationException error) when (error.Message.Contains("reserved_moov_size", StringComparison.OrdinalIgnoreCase) ||
             error.Message.Contains("moov atom not large enough", StringComparison.OrdinalIgnoreCase))
@@ -51,7 +64,7 @@ internal static class ReplayExport
             // При неожиданно большом заголовке сохраняем повтор прежним безопасным способом.
             reserved = false;
             await CaptureProcesses.RunAsync(CaptureProcesses.Ffmpeg, arguments.Concat(["-movflags", "+faststart", destination]),
-                TimeSpan.FromMinutes(3), cancellation, inputFiles: files);
+                TimeSpan.FromMinutes(3), inputFiles: files, cancellation: cancellation);
         }
         return new(timer.Elapsed.TotalMilliseconds, segments.Sum(segment => new FileInfo(segment.Path).Length), reserved);
     }

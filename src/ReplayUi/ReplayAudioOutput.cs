@@ -7,6 +7,7 @@ internal sealed class ReplayAudioOutput : IDisposable
 {
     private readonly object _sync = new();
     private readonly SemaphoreSlim _initialization = new(1);
+    private int _initUsers = 1;
     private State? _state;
     private Lease? _owner;
     private bool _disposed;
@@ -52,7 +53,9 @@ internal sealed class ReplayAudioOutput : IDisposable
                 // Поздняя очистка предыдущего клипа не останавливает уже открытый следующий.
                 if (!ReferenceEquals(_output._owner, this)) return;
                 _output._owner = null;
-                try { _state.Player.Stop(); } finally { Volatile.Write(ref _state.Input.Source, null); }
+                try { _state.Player.Stop(); }
+                catch (Exception error) { Volatile.Write(ref _state.Failure, error); }
+                finally { Volatile.Write(ref _state.Input.Source, null); }
             }
         }
     }
@@ -78,37 +81,68 @@ internal sealed class ReplayAudioOutput : IDisposable
         }
         catch { player.Dispose(); throw; }
     }
+    private bool TryAddInitUser()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _initUsers);
+            if (current <= 0) return false;
+            if (Interlocked.CompareExchange(ref _initUsers, current + 1, current) == current) return true;
+        }
+    }
+
+    private void ReleaseInitUser()
+    {
+        if (Interlocked.Decrement(ref _initUsers) == 0)
+            _initialization.Dispose();
+    }
+
     public async Task<Lease> AcquireAsync(ISampleProvider source, CancellationToken cancellation)
     {
-        await _initialization.WaitAsync(cancellation).ConfigureAwait(false);
+        ObjectDisposedException.ThrowIf(!TryAddInitUser(), this);
         try
         {
-            await EnsureAsync().ConfigureAwait(false); cancellation.ThrowIfCancellationRequested();
-            lock (_sync)
+            await _initialization.WaitAsync(cancellation).ConfigureAwait(false);
+            try
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                State state = _state!; state.Player.Stop();
-                Volatile.Write(ref state.Input.Source, source);
-                return _owner = new Lease(this, state);
+                await EnsureAsync().ConfigureAwait(false); cancellation.ThrowIfCancellationRequested();
+                lock (_sync)
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    State state = _state!;
+                    try { state.Player.Stop(); }
+                    catch (Exception error) { Volatile.Write(ref state.Failure, error); throw; }
+                    Volatile.Write(ref state.Input.Source, source);
+                    return _owner = new Lease(this, state);
+                }
             }
+            finally { _initialization.Release(); }
         }
-        finally { _initialization.Release(); }
+        finally { ReleaseInitUser(); }
     }
     public async Task WarmAsync()
     {
-        await _initialization.WaitAsync().ConfigureAwait(false);
+        ObjectDisposedException.ThrowIf(!TryAddInitUser(), this);
         try
         {
-            await EnsureAsync().ConfigureAwait(false);
+            await _initialization.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await EnsureAsync().ConfigureAwait(false);
+            }
+            finally { _initialization.Release(); }
         }
-        finally { _initialization.Release(); }
+        finally { ReleaseInitUser(); }
     }
     public void Dispose()
     {
+        bool releaseInit = false;
         lock (_sync)
         {
             if (_disposed) return; _disposed = true; _owner = null;
             _state?.Player.Dispose(); _state = null;
+            releaseInit = true;
         }
+        if (releaseInit) ReleaseInitUser();
     }
 }

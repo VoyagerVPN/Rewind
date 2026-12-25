@@ -1,8 +1,11 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Encodings.Web;
+using System.Text.RegularExpressions;
 using System.Text.Unicode;
 using Rewind.DiskBuffer;
 
@@ -18,9 +21,17 @@ public sealed record SavedReplay(string File, string Thumbnail, double Duration,
     string[]? AudioSources = null, string? MonitorDeviceName = null, string? EventId = null, string[]? RelatedFiles = null,
     string? ApplicationName = null, string? SessionId = null, DateTime? SessionStartedUtc = null, DateTime? SavedAtUtc = null);
 
-public sealed class DesktopReplaySession : IAsyncDisposable
+public sealed partial class DesktopReplaySession : IAsyncDisposable
 {
+    private const int MaxPreservedEmergencyBuffers = 2;
     private static readonly JsonSerializerOptions AudioLogJson = new() { Encoder = JavaScriptEncoder.Create(UnicodeRanges.BasicLatin, UnicodeRanges.Cyrillic) };
+    [GeneratedRegex(@"^\d{8}-\d{6}-[0-9a-f]{8}$", RegexOptions.CultureInvariant)]
+    private static partial Regex SessionFolderRegex();
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetDiskFreeSpaceExW(string directoryName, out ulong freeBytesAvailable, out ulong totalBytes, out ulong totalFreeBytes);
+
     private readonly object _gate = new();
     private readonly CaptureSettings _settings;
     private readonly Process _capture;
@@ -29,12 +40,15 @@ public sealed class DesktopReplaySession : IAsyncDisposable
     private readonly long _epoch;
     private sealed class Track(CaptureSettings settings, CaptureMonitor monitor, MonitorRecordingProfile profile, string root)
     {
+        public readonly object ManifestGate = new();
         public readonly CaptureMonitor Monitor = monitor;
         public readonly MonitorRecordingProfile Profile = profile;
         public readonly string Root = root;
         public readonly string Manifest = Path.Combine(root, "segments.csv");
         public readonly DiskReplayBuffer Buffer = new(root, TimeSpan.FromSeconds(settings.HistorySeconds + 10), continuousTimeline: true);
         public int LastSequence = -1;
+        public DateTime LastManifestWriteUtc;
+        public long LastManifestLength = -1;
         public double ClosedEnd;
     }
     private readonly Track[] _tracks;
@@ -48,6 +62,7 @@ public sealed class DesktopReplaySession : IAsyncDisposable
     private readonly SemaphoreSlim _stopGate = new(1);
     private volatile bool _stopRequested;
     private bool _stopped;
+    private int _disposed;
     private string? _error;
     private double _mediaEnd;
     private double _closedEnd;
@@ -63,11 +78,13 @@ public sealed class DesktopReplaySession : IAsyncDisposable
     {
         string ffmpeg = CaptureProcesses.Ffmpeg;
         _settings = settings;
+        string bufferRoot = Path.Combine(Path.GetFullPath(settings.StorageRoot), "Buffer");
         string id = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N")[..8];
-        _sessionRoot = Path.Combine(Path.GetFullPath(settings.StorageRoot), "Buffer", id);
+        _sessionRoot = Path.Combine(bufferRoot, id);
         Directory.CreateDirectory(_sessionRoot);
         Directory.CreateDirectory(Path.Combine(settings.StorageRoot, "Clips"));
-        long free = new DriveInfo(Path.GetPathRoot(_sessionRoot)!).AvailableFreeSpace;
+        CleanupOldSessionBuffers(bufferRoot, _sessionRoot);
+        long free = GetAvailableFreeSpace(_sessionRoot);
         if (free < 1024L * 1024 * 1024) throw new IOException(Localization.Text("Message.LessThan1GibOfDiskSpaceIsAvailableForRecording"));
         _maximumBufferBytes = Math.Min(16L * 1024 * 1024 * 1024, free - 512L * 1024 * 1024);
         _tracks = settings.ResolveMonitorProfiles().Where(profile => profile.Enabled).Select((profile, index) =>
@@ -76,48 +93,134 @@ public sealed class DesktopReplaySession : IAsyncDisposable
             return new Track(settings, monitors.Single(monitor => profile.Identity is null ? monitor.DeviceName == profile.DeviceName : monitor.Identity == profile.Identity), profile, root);
         }).ToArray();
         long epoch = _epoch = (long)(Stopwatch.GetTimestamp() * (10_000_000.0 / Stopwatch.Frequency));
-        _audio = settings.CaptureSystemAudio || settings.SeparateDiscord || settings.CaptureMicrophone ? new SystemAudioPipe(settings, applicationProcessId, epochQpc100ns: epoch) : null;
-        _native = _tracks.Select((track, index) => new NativeCaptureBridge(track.Monitor, track.Profile, epoch,
-            Path.Combine(_sessionRoot, $"native-{index}.log"), diagnosticWarning, readMonitors)).ToArray();
-        var arguments = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostats", "-stats_period", "0.25", "-progress", "pipe:1", "-copyts" };
-        if (_audio is not null) arguments.AddRange(["-probesize", "32", "-analyzeduration", "1", "-f", "f32le", "-ar", "48000", "-ac", "6", "-channel_layout", "5.1", "-i", _audio.Path]);
-        var filters = new List<string>();
-        foreach (var (track, index) in _tracks.Select((track, index) => (track, index)))
+        SystemAudioPipe? audio = null;
+        var bridges = new List<NativeCaptureBridge>(_tracks.Length);
+        try
         {
-            // Ноль включает автоматический анализ FFmpeg до 7 с, переполняя PCM при тихом видеопотоке.
-            arguments.AddRange(["-probesize", "4096", "-analyzeduration", "1", "-fpsprobesize", "0", "-f", "mpegts", "-i", _native[index].Path]);
-        }
-        if (_audio is not null)
-        {
-            string[] allSources = ["system", "discord", "microphone"];
-            filters.Add("[0:a]asplit=" + (_audio.Sources.Length * _tracks.Length) + string.Concat(_tracks.SelectMany((_, index) => _audio.Sources.Select(source => $"[raw_{source}{index}]"))));
-            foreach (int index in Enumerable.Range(0, _tracks.Length))
-            foreach (string source in _audio.Sources)
+            audio = settings.CaptureSystemAudio || settings.SeparateDiscord || settings.CaptureMicrophone
+                ? new SystemAudioPipe(settings, applicationProcessId, epochQpc100ns: epoch) : null;
+            for (int index = 0; index < _tracks.Length; index++)
             {
-                int channel = Array.IndexOf(allSources, source) * 2;
-                filters.Add($"[raw_{source}{index}]pan=stereo|c0=c{channel}|c1=c{channel + 1}[{source}{index}]");
+                Track track = _tracks[index];
+                bridges.Add(new NativeCaptureBridge(track.Monitor, track.Profile, epoch,
+                    Path.Combine(_sessionRoot, $"native-{index}.log"), diagnosticWarning, readMonitors));
             }
+            _audio = audio;
+            _native = bridges.ToArray();
+            var arguments = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostats", "-stats_period", "0.25", "-progress", "pipe:1", "-copyts" };
+            if (_audio is not null) arguments.AddRange(["-probesize", "32", "-analyzeduration", "1", "-f", "f32le", "-ar", "48000", "-ac", "6", "-channel_layout", "5.1", "-i", _audio.Path]);
+            var filters = new List<string>();
+            foreach (var (track, index) in _tracks.Select((track, index) => (track, index)))
+            {
+                // Ноль включает автоматический анализ FFmpeg до 7 с, переполняя PCM при тихом видеопотоке.
+                arguments.AddRange(["-probesize", "4096", "-analyzeduration", "1", "-fpsprobesize", "0", "-f", "mpegts", "-i", _native[index].Path]);
+            }
+            if (_audio is not null)
+            {
+                string[] allSources = ["system", "discord", "microphone"];
+                filters.Add("[0:a]asplit=" + (_audio.Sources.Length * _tracks.Length) + string.Concat(_tracks.SelectMany((_, index) => _audio.Sources.Select(source => $"[raw_{source}{index}]"))));
+                foreach (int index in Enumerable.Range(0, _tracks.Length))
+                foreach (string source in _audio.Sources)
+                {
+                    int channel = Array.IndexOf(allSources, source) * 2;
+                    filters.Add($"[raw_{source}{index}]pan=stereo|c0=c{channel}|c1=c{channel + 1}[{source}{index}]");
+                }
+            }
+            if (filters.Count > 0) arguments.AddRange(["-filter_complex", string.Join(';', filters)]);
+            foreach (var (track, index) in _tracks.Select((track, index) => (track, index)))
+            {
+                arguments.AddRange([
+                    "-map", $"{index + (_audio is null ? 0 : 1)}:v:0", "-c:v", "copy",
+                ]);
+                if (_audio is not null)
+                {
+                    foreach (var (source, audioIndex) in _audio.Sources.Select((source, audioIndex) => (source, audioIndex)))
+                        arguments.AddRange(["-map", $"[{source}{index}]", $"-metadata:s:a:{audioIndex}", "title=" + source, $"-metadata:s:a:{audioIndex}", "handler_name=" + source]);
+                    arguments.AddRange(["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]);
+                }
+                else arguments.Add("-an");
+                arguments.AddRange(ReplayExport.SegmentArguments(track.Root, track.Manifest, settings.HistorySeconds / 2 + 24));
+            }
+            _capture = CaptureProcesses.Start(ffmpeg, arguments);
         }
-        if (filters.Count > 0) arguments.AddRange(["-filter_complex", string.Join(';', filters)]);
-        foreach (var (track, index) in _tracks.Select((track, index) => (track, index)))
+        catch
         {
-        arguments.AddRange([
-            "-map", $"{index + (_audio is null ? 0 : 1)}:v:0", "-c:v", "copy",
-            ]);
-        if (_audio is not null)
-        {
-            foreach (var (source, audioIndex) in _audio.Sources.Select((source, audioIndex) => (source, audioIndex)))
-                arguments.AddRange(["-map", $"[{source}{index}]", $"-metadata:s:a:{audioIndex}", "title=" + source, $"-metadata:s:a:{audioIndex}", "handler_name=" + source]);
-            arguments.AddRange(["-c:a", "aac", "-b:a", "192k", "-ar", "48000"]);
+            foreach (NativeCaptureBridge bridge in bridges)
+                DisposeSyncBounded(bridge);
+            if (audio is not null) DisposeSyncBounded(audio);
+            _stopGate.Dispose();
+            throw;
         }
-        else arguments.Add("-an");
-        arguments.AddRange(ReplayExport.SegmentArguments(track.Root, track.Manifest, settings.HistorySeconds / 2 + 24));
-        }
-        try { _capture = CaptureProcesses.Start(ffmpeg, arguments); }
-        catch { foreach (NativeCaptureBridge native in _native) native.DisposeAsync().AsTask().GetAwaiter().GetResult(); if (_audio is not null) _audio.DisposeAsync().AsTask().GetAwaiter().GetResult(); throw; }
         _outputReader = ReadProgressAsync();
         _errorReader = ReadErrorsAsync();
         _watcher = WatchAsync();
+    }
+
+    private static void DisposeSyncBounded(IAsyncDisposable disposable)
+    {
+        try { Task.Run(() => disposable.DisposeAsync().AsTask()).Wait(TimeSpan.FromSeconds(5)); }
+        catch (Exception) { }
+    }
+
+    private static long GetAvailableFreeSpace(string directory)
+    {
+        if (!GetDiskFreeSpaceExW(directory, out ulong freeBytes, out _, out _))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return freeBytes > long.MaxValue ? long.MaxValue : (long)freeBytes;
+    }
+
+    private static void CleanupOldSessionBuffers(string bufferRoot, string currentSessionRoot)
+    {
+        if (!Directory.Exists(bufferRoot)) return;
+        string currentFull = Path.GetFullPath(currentSessionRoot);
+        var options = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+        var sessionDirectories = new List<string>();
+        try
+        {
+            foreach (string directory in Directory.EnumerateDirectories(bufferRoot, "*", options))
+            {
+                string full = Path.GetFullPath(directory);
+                if (string.Equals(full, currentFull, StringComparison.OrdinalIgnoreCase)) continue;
+                string name = Path.GetFileName(full);
+                if (!SessionFolderRegex().IsMatch(name)) continue;
+                sessionDirectories.Add(full);
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return; }
+
+        // Имена начинаются с yyyyMMdd-HHmmss (UTC): обратная сортировка ставит свежие сессии первыми.
+        sessionDirectories.Sort(static (a, b) => StringComparer.Ordinal.Compare(Path.GetFileName(b), Path.GetFileName(a)));
+        int preservedEmergency = 0;
+        foreach (string directory in sessionDirectories)
+        {
+            bool hasSegments;
+            try
+            {
+                hasSegments = Directory.EnumerateFiles(directory, "part*." + ReplayExport.Extension,
+                    new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }).Any();
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { continue; }
+
+            if (hasSegments && preservedEmergency < MaxPreservedEmergencyBuffers)
+            {
+                preservedEmergency++;
+                continue;
+            }
+            try { Directory.Delete(directory, recursive: true); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    private bool IsCaptureExited()
+    {
+        try { return _capture.HasExited; }
+        catch (Exception error) when (error is InvalidOperationException or Win32Exception or ObjectDisposedException) { return true; }
+    }
+
+    private async Task TryWriteQuitAsync()
+    {
+        try { await _capture.StandardInput.WriteLineAsync("q"); await _capture.StandardInput.FlushAsync(); }
+        catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { }
     }
 
     public static DesktopReplaySession Start(CaptureSettings settings, CaptureMonitor monitor, uint? applicationProcessId = null, Action<string>? diagnosticWarning = null)
@@ -160,7 +263,8 @@ public sealed class DesktopReplaySession : IAsyncDisposable
             metrics.Sources.Sum(source => source.Buffer is null ? 0 : source.Buffer.OverflowEvents + source.Buffer.LateFrames +
                 source.Buffer.OverlappingFrames + source.Reconnects + (source.InputTiming?.ClockCorrections ?? 0));
         DateTime now = DateTime.UtcNow;
-        if (!force && events == _lastAudioMetricEvents && now - _lastAudioMetricsUtc < TimeSpan.FromSeconds(5)) return;
+        TimeSpan elapsed = now - _lastAudioMetricsUtc;
+        if (!force && (elapsed < TimeSpan.FromSeconds(1) || events == _lastAudioMetricEvents && elapsed < TimeSpan.FromSeconds(5))) return;
         try
         {
             // Два файла по 4 МиБ ограничивают размер журнала даже при суточной записи.
@@ -168,7 +272,9 @@ public sealed class DesktopReplaySession : IAsyncDisposable
                 File.Move(AudioDiagnosticsFile, Path.Combine(_sessionRoot, "audio-metrics.previous.jsonl"), overwrite: true);
             string line = JsonSerializer.Serialize(new { utc = now, final = force, metrics }, AudioLogJson) + "\n";
             await File.AppendAllTextAsync(AudioDiagnosticsFile, line);
-            await File.WriteAllTextAsync(AudioSummaryFile, $"Состояние на {DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}\n" + metrics.Describe() + "\n");
+            await File.WriteAllTextAsync(AudioSummaryFile,
+                Localization.Format("Format.AudioDiagnosticsTimestamp", DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture)) +
+                "\n" + metrics.Describe() + "\n");
             _audioMetricsError = null;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -180,10 +286,10 @@ public sealed class DesktopReplaySession : IAsyncDisposable
     {
         get
         {
-            lock (_gate) return new ReplayStatus(!_stopRequested && _error is null && !_capture.HasExited,
+            lock (_gate) return new ReplayStatus(!_stopped && !_stopRequested && _error is null && !IsCaptureExited(),
                 Math.Max(0, Math.Min(_closedEnd - RecordingStartSeconds(_tracks), _settings.HistorySeconds)), _mediaEnd, _bufferBytes,
                 _frames, _duplicates, _saves.Count(task => !task.IsCompleted), _error)
-                { Recovering = !_stopRequested && _error is null && _native.Any(native => native.Recovering) };
+                { Recovering = !_stopped && !_stopRequested && _error is null && _native.Any(native => native.Recovering) };
         }
     }
 
@@ -216,9 +322,22 @@ public sealed class DesktopReplaySession : IAsyncDisposable
             double duration = Math.Min(requested, end - RecordingStartSeconds(tracks));
             if (duration < 1) throw new InvalidOperationException(Localization.Text("Message.ThereIsNotEnoughVideoForAReplayYet"));
             // Момент события фиксируется под блокировкой, упаковка и файловые операции идут вне UI.
+            TimeSpan holdStart = TimeSpan.FromSeconds(Math.Max(0, end - duration));
+            TimeSpan holdEnd = TimeSpan.FromSeconds(end);
+            var holds = new IDisposable[tracks.Length];
+            try
+            {
+                for (int index = 0; index < tracks.Length; index++)
+                    holds[index] = tracks[index].Buffer.HoldRange(holdStart, holdEnd);
+            }
+            catch
+            {
+                foreach (IDisposable? hold in holds) hold?.Dispose();
+                throw;
+            }
             string application = ReplayFileName.ApplicationFolder(applicationName);
             DateTime requestedAt = DateTime.Now;
-            Task<SavedReplay[]> save = Task.Run(() => SaveGroupAsync(tracks, end, duration, application, requestedAt, sessionId, sessionStartedUtc));
+            Task<SavedReplay[]> save = Task.Run(() => SaveGroupAsync(tracks, holds, end, duration, application, requestedAt, sessionId, sessionStartedUtc));
             _saves.Add(save);
             return save;
         }
@@ -248,12 +367,20 @@ public sealed class DesktopReplaySession : IAsyncDisposable
         return tracks;
     }
 
-    private async Task<SavedReplay[]> SaveGroupAsync(Track[] tracks, double end, double duration, string application, DateTime requestedAt, string? sessionId, DateTime? sessionStartedUtc)
+    private async Task<SavedReplay[]> SaveGroupAsync(Track[] tracks, IDisposable[] holds, double end, double duration, string application, DateTime requestedAt, string? sessionId, DateTime? sessionStartedUtc)
     {
         string eventId = DateTime.UtcNow.ToString("yyyyMMdd-HHmmss-fff") + "-" + Guid.NewGuid().ToString("N")[..6];
         string destination = _settings.ResolveReplayFolder(application);
-        Directory.CreateDirectory(destination);
-        SavedReplay[] saved = await Task.WhenAll(tracks.Select(track => SaveCoreAsync(track, end, duration, eventId, application, destination, requestedAt, tracks.Length > 1, sessionId, sessionStartedUtc)));
+        try
+        {
+            Directory.CreateDirectory(destination);
+        }
+        catch
+        {
+            foreach (IDisposable hold in holds) hold.Dispose();
+            throw;
+        }
+        SavedReplay[] saved = await Task.WhenAll(tracks.Select((track, index) => SaveCoreAsync(track, holds[index], end, duration, eventId, application, destination, requestedAt, tracks.Length > 1, sessionId, sessionStartedUtc)));
         string[] files = saved.Select(replay => replay.File).ToArray();
         for (int index = 0; index < saved.Length; index++)
         {
@@ -262,69 +389,125 @@ public sealed class DesktopReplaySession : IAsyncDisposable
         return saved;
     }
 
-    private async Task<SavedReplay> SaveCoreAsync(Track track, double end, double duration, string eventId, string application, string destination, DateTime requestedAt, bool multiple, string? sessionId, DateTime? sessionStartedUtc)
+    private async Task<SavedReplay> SaveCoreAsync(Track track, IDisposable hold, double end, double duration, string eventId, string application, string destination, DateTime requestedAt, bool multiple, string? sessionId, DateTime? sessionStartedUtc)
     {
         var timer = Stopwatch.StartNew();
-        while (true)
-        {
-            double closed;
-            string? error;
-            lock (_gate) { closed = track.ClosedEnd; error = _error; }
-            if (closed >= end) break;
-            if (error is not null) throw new IOException(error);
-            if (timer.Elapsed > TimeSpan.FromSeconds(8)) throw new TimeoutException(Localization.Text("Message.ACompletedReplaySegmentWasNotReceived"));
-            await Task.Delay(50);
-        }
-        using ReplayLease lease = track.Buffer.Reserve(TimeSpan.FromSeconds(end), TimeSpan.FromSeconds(duration));
-        string id = eventId + "-" + string.Concat(track.Profile.DeviceName.Where(char.IsLetterOrDigit));
-        string screen = string.Concat(track.Profile.DeviceName.Where(char.IsLetterOrDigit));
-        string partial = Path.Combine(destination, Guid.NewGuid().ToString("N") + ".partial.mp4");
-        string? nameReservation = null;
-        double start = lease.Segments[0].Start.TotalSeconds;
-        double leading = end - duration - start;
-        (int width, int height) = track.Profile.OutputSize(track.Monitor.Width, track.Monitor.Height);
-        var metadata = new SavedReplay("", "", 0, width, height, track.Profile.Fps, end, duration, leading, 0,
-            _settings.CaptureSystemAudio, _audio?.Sources ?? [], track.Profile.DeviceName, eventId,
-            ApplicationName: application, SessionId: sessionId, SessionStartedUtc: sessionStartedUtc?.ToUniversalTime(), SavedAtUtc: requestedAt.ToUniversalTime());
+        ReplayLease lease;
         try
         {
-            double closeWaitMs = timer.Elapsed.TotalMilliseconds;
-            ReplayExportDiagnostics export = await ReplayExport.ExportAsync(lease.Segments, partial,
-                new(ReplayMetadata.Comment(metadata), _audio?.Sources ?? [], track.Profile.Fps, end - start));
-            double beforeProbeMs = timer.Elapsed.TotalMilliseconds;
-            string json = await CaptureProcesses.RunAsync(CaptureProcesses.Ffprobe,
-                ["-v", "error", "-show_streams", "-show_format", "-of", "json", partial], TimeSpan.FromSeconds(15));
-            using JsonDocument probe = JsonDocument.Parse(json);
-            JsonElement video = probe.RootElement.GetProperty("streams").EnumerateArray().Single(stream => stream.GetProperty("codec_type").GetString() == "video");
-            int audioCount = probe.RootElement.GetProperty("streams").EnumerateArray().Count(stream => stream.GetProperty("codec_type").GetString() == "audio");
-            if (audioCount != (_audio?.Sources.Length ?? 0)) throw new InvalidDataException(Localization.Text("Message.TheSavedReplayIsMissingExpectedAudioTracks"));
-            double seconds = double.Parse(probe.RootElement.GetProperty("format").GetProperty("duration").GetString()!, CultureInfo.InvariantCulture);
-            // r_frame_rate — оценка общей сетки временных меток, а не число кадров в секунду.
-            // После миллисекундных MKV-сегментов 30 FPS иногда определяется как 120/1.
-            string[] rate = video.GetProperty("avg_frame_rate").GetString()!.Split('/');
-            double measuredFps = double.Parse(rate[0], CultureInfo.InvariantCulture) / double.Parse(rate[1], CultureInfo.InvariantCulture);
-            // Просадка частоты не должна уничтожать пригодный повтор. Приёмка 120 FPS
-            // отдельно проверяет номера кадров; здесь проверяется читаемость файла.
-            if (!double.IsFinite(measuredFps) || measuredFps <= 0 || measuredFps > track.Profile.Fps * 1.1)
-                throw new InvalidDataException(Localization.Text("Message.TheSavedFileHasAnInvalidFrameRate"));
-            double fps = measuredFps;
-            if (seconds < duration - 0.1 || Math.Abs(seconds - (duration + leading)) > .25) throw new InvalidDataException(Localization.Text("Message.TheSavedReplayDurationDoesNotMatchTheRequestedDuration"));
-            // Имя с размером формируется после экспорта; метаданные MP4 не содержат путь файла.
-            long bytes = new FileInfo(partial).Length;
-            string final = ReplayFileName.Reserve(destination, _settings.EffectiveFileNameFormat, application, requestedAt, duration, screen, multiple, bytes);
-            nameReservation = Path.ChangeExtension(final, ".partial.mp4");
-            File.Move(partial, final);
-            var replay = metadata with { File = final, Duration = seconds, Width = video.GetProperty("width").GetInt32(), Height = video.GetProperty("height").GetInt32(),
-                Fps = fps, Bytes = bytes };
-            await File.WriteAllTextAsync(Path.Combine(track.Root, "save-" + id + ".json"), JsonSerializer.Serialize(new
-                { closeWaitMs, export, probeMs = timer.Elapsed.TotalMilliseconds - beforeProbeMs, totalMs = timer.Elapsed.TotalMilliseconds,
-                    segments = lease.Segments.Count, replay.Bytes, replay.Duration, replay.Fps }));
-            return replay;
+            while (true)
+            {
+                double closed;
+                string? error;
+                lock (_gate) { closed = track.ClosedEnd; error = _error; }
+                if (closed >= end) break;
+                if (error is not null) throw new IOException(error);
+                if (_stopRequested && IsCaptureExited())
+                {
+                    RegisterClosedSegments(track);
+                    lock (_gate) closed = track.ClosedEnd;
+                    if (closed >= end) break;
+                    throw new IOException(Localization.Text("Message.CaptureStopped"));
+                }
+                if (timer.Elapsed > TimeSpan.FromSeconds(8)) throw new TimeoutException(Localization.Text("Message.ACompletedReplaySegmentWasNotReceived"));
+                await Task.Delay(50);
+            }
+            lease = track.Buffer.Reserve(TimeSpan.FromSeconds(end), TimeSpan.FromSeconds(duration));
         }
         finally
         {
-            if (File.Exists(partial)) File.Delete(partial);
-            if (nameReservation is not null && File.Exists(nameReservation)) File.Delete(nameReservation);
+            hold.Dispose();
+        }
+        using (lease)
+        {
+            string id = eventId + "-" + string.Concat(track.Profile.DeviceName.Where(char.IsLetterOrDigit));
+            string screen = string.Concat(track.Profile.DeviceName.Where(char.IsLetterOrDigit));
+            string partial = Path.Combine(destination, Guid.NewGuid().ToString("N") + ".partial.mp4");
+            string? nameReservation = null;
+            double start = lease.Segments[0].Start.TotalSeconds;
+            double leading = end - duration - start;
+            (int width, int height) = track.Profile.OutputSize(track.Monitor.Width, track.Monitor.Height);
+            var metadata = new SavedReplay("", "", 0, width, height, track.Profile.Fps, end, duration, leading, 0,
+                _settings.CaptureSystemAudio, _audio?.Sources ?? [], track.Profile.DeviceName, eventId,
+                ApplicationName: application, SessionId: sessionId, SessionStartedUtc: sessionStartedUtc?.ToUniversalTime(), SavedAtUtc: requestedAt.ToUniversalTime());
+            try
+            {
+                double closeWaitMs = timer.Elapsed.TotalMilliseconds;
+                ReplayExportDiagnostics export = await ReplayExport.ExportAsync(lease.Segments, partial,
+                    new(ReplayMetadata.Comment(metadata), _audio?.Sources ?? [], track.Profile.Fps, end - start));
+                double beforeProbeMs = timer.Elapsed.TotalMilliseconds;
+                string json = await CaptureProcesses.RunAsync(CaptureProcesses.Ffprobe,
+                    ["-v", "error", "-show_streams", "-show_format", "-of", "json", partial], TimeSpan.FromSeconds(15));
+                double seconds, measuredFps;
+                int probedWidth, probedHeight;
+                try
+                {
+                    using JsonDocument probe = JsonDocument.Parse(json);
+                    if (!probe.RootElement.TryGetProperty("streams", out JsonElement streamsElement) || streamsElement.ValueKind != JsonValueKind.Array)
+                        throw new InvalidDataException(Localization.Text("Message.TheSavedFileHasAnInvalidFrameRate"));
+                    JsonElement? videoElement = null;
+                    int audioCount = 0;
+                    foreach (JsonElement stream in streamsElement.EnumerateArray())
+                    {
+                        if (!stream.TryGetProperty("codec_type", out JsonElement codecType)) continue;
+                        string? type = codecType.GetString();
+                        if (type == "video") videoElement = stream;
+                        else if (type == "audio") audioCount++;
+                    }
+                    if (videoElement is not JsonElement video)
+                        throw new InvalidDataException(Localization.Text("Message.TheSavedFileHasAnInvalidFrameRate"));
+                    if (audioCount != (_audio?.Sources.Length ?? 0))
+                        throw new InvalidDataException(Localization.Text("Message.TheSavedReplayIsMissingExpectedAudioTracks"));
+                    if (!probe.RootElement.TryGetProperty("format", out JsonElement formatElement) ||
+                        !formatElement.TryGetProperty("duration", out JsonElement durationElement) ||
+                        durationElement.GetString() is not string durationText ||
+                        !double.TryParse(durationText, NumberStyles.Float, CultureInfo.InvariantCulture, out seconds))
+                        throw new InvalidDataException(Localization.Text("Message.TheSavedReplayDurationDoesNotMatchTheRequestedDuration"));
+                    // r_frame_rate — оценка общей сетки временных меток, а не число кадров в секунду.
+                    // После миллисекундных MKV-сегментов 30 FPS иногда определяется как 120/1.
+                    if (!video.TryGetProperty("avg_frame_rate", out JsonElement rateElement) ||
+                        rateElement.GetString() is not string rateText)
+                        throw new InvalidDataException(Localization.Text("Message.TheSavedFileHasAnInvalidFrameRate"));
+                    string[] rate = rateText.Split('/');
+                    if (rate.Length != 2 ||
+                        !double.TryParse(rate[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double rateNumerator) ||
+                        !double.TryParse(rate[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double rateDenominator) ||
+                        rateDenominator <= 0)
+                        throw new InvalidDataException(Localization.Text("Message.TheSavedFileHasAnInvalidFrameRate"));
+                    measuredFps = rateNumerator / rateDenominator;
+                    if (!video.TryGetProperty("width", out JsonElement widthElement) || !widthElement.TryGetInt32(out probedWidth) ||
+                        !video.TryGetProperty("height", out JsonElement heightElement) || !heightElement.TryGetInt32(out probedHeight))
+                        throw new InvalidDataException(Localization.Text("Message.TheSavedFileHasAnInvalidFrameRate"));
+                }
+                catch (JsonException error)
+                {
+                    throw new InvalidDataException(Localization.Text("Message.TheSavedFileHasAnInvalidFrameRate"), error);
+                }
+                // Просадка частоты не должна уничтожать пригодный повтор. Приёмка 120 FPS
+                // отдельно проверяет номера кадров; здесь проверяется читаемость файла.
+                if (!double.IsFinite(measuredFps) || measuredFps <= 0 || measuredFps > track.Profile.Fps * 1.1)
+                    throw new InvalidDataException(Localization.Text("Message.TheSavedFileHasAnInvalidFrameRate"));
+                double fps = measuredFps;
+                if (seconds < duration - 0.1 || Math.Abs(seconds - (duration + leading)) > .25) throw new InvalidDataException(Localization.Text("Message.TheSavedReplayDurationDoesNotMatchTheRequestedDuration"));
+                // Имя с размером формируется после экспорта; метаданные MP4 не содержат путь файла.
+                long bytes = new FileInfo(partial).Length;
+                string final = ReplayFileName.Reserve(destination, _settings.EffectiveFileNameFormat, application, requestedAt, duration, screen, multiple, bytes);
+                nameReservation = Path.ChangeExtension(final, ".partial.mp4");
+                File.Move(partial, final);
+                var replay = metadata with { File = final, Duration = seconds, Width = probedWidth, Height = probedHeight,
+                    Fps = fps, Bytes = bytes };
+                await File.WriteAllTextAsync(Path.Combine(track.Root, "save-" + id + ".json"), JsonSerializer.Serialize(new
+                    { closeWaitMs, export, probeMs = timer.Elapsed.TotalMilliseconds - beforeProbeMs, totalMs = timer.Elapsed.TotalMilliseconds,
+                        segments = lease.Segments.Count, replay.Bytes, replay.Duration, replay.Fps }));
+                return replay;
+            }
+            finally
+            {
+                try { if (File.Exists(partial)) File.Delete(partial); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+                try { if (nameReservation is not null && File.Exists(nameReservation)) File.Delete(nameReservation); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            }
         }
     }
 
@@ -349,7 +532,7 @@ public sealed class DesktopReplaySession : IAsyncDisposable
         {
             lock (_gate)
             {
-                _errors.Enqueue(line.Length > 1000 ? line[^1000..] : line);
+                _errors.Enqueue($"[{DateTimeOffset.UtcNow:O}] " + (line.Length > 1000 ? line[^1000..] : line));
                 while (_errors.Count > 200) _errors.Dequeue();
             }
         }
@@ -357,6 +540,7 @@ public sealed class DesktopReplaySession : IAsyncDisposable
 
     private async Task WatchAsync()
     {
+        long lastDiskCheck = 0;
         try
         {
             do
@@ -365,16 +549,20 @@ public sealed class DesktopReplaySession : IAsyncDisposable
                 if (!_stopRequested && _native.FirstOrDefault(native => native.Error is not null)?.Error is string videoError) throw new IOException(videoError);
                 if (!_stopRequested && _audio?.Error is string audioError)
                 {
-                    string detail; lock (_gate) detail = string.Join("\n", _errors);
+                    string detail; lock (_gate) detail = string.Join("\n", _errors.ToArray());
                     throw new IOException(audioError + "\n" + detail);
                 }
                 RegisterClosedSegments();
                 long bytes = MeasureBufferBytes();
                 lock (_gate) _bufferBytes = bytes;
                 if (bytes > _maximumBufferBytes) throw new IOException(Localization.Text("Message.TheDiskBufferSafetyLimitWasReachedCaptureStopped"));
-                if (new DriveInfo(Path.GetPathRoot(_sessionRoot)!).AvailableFreeSpace < 512L * 1024 * 1024)
-                    throw new IOException(Localization.Text("Message.LessThan512MibRemainsOnDiskCaptureStoppedSavedClipsWereNotDeleted"));
-                if (_capture.HasExited) break;
+                if (lastDiskCheck == 0 || Stopwatch.GetElapsedTime(lastDiskCheck) >= TimeSpan.FromSeconds(2.5))
+                {
+                    lastDiskCheck = Stopwatch.GetTimestamp();
+                    if (GetAvailableFreeSpace(_sessionRoot) < 512L * 1024 * 1024)
+                        throw new IOException(Localization.Text("Message.LessThan512MibRemainsOnDiskCaptureStoppedSavedClipsWereNotDeleted"));
+                }
+                if (IsCaptureExited()) break;
                 await Task.Delay(250);
             } while (true);
             await _capture.WaitForExitAsync();
@@ -383,12 +571,36 @@ public sealed class DesktopReplaySession : IAsyncDisposable
             if (!_stopRequested && _native.FirstOrDefault(native => native.Error is not null)?.Error is string finalVideoError)
                 throw new IOException(finalVideoError);
             if (!_stopRequested || _capture.ExitCode != 0)
-                throw new IOException(Localization.Text("Message.CaptureEnded") + string.Join("\n", _errors));
+            {
+                string detail; lock (_gate) detail = string.Join("\n", _errors.ToArray());
+                throw new IOException(Localization.Text("Message.CaptureEnded") + detail);
+            }
         }
         catch (Exception error)
         {
-            lock (_gate) _error = error.Message;
-            if (!_capture.HasExited) { _capture.Kill(entireProcessTree: true); await _capture.WaitForExitAsync(); }
+            lock (_gate)
+            {
+                _error = error.Message;
+                _errors.Enqueue($"[{DateTimeOffset.UtcNow:O}] capture-failed: {error}");
+            }
+            bool killed = !IsCaptureExited();
+            if (killed)
+            {
+                CaptureProcesses.TryKill(_capture);
+                try { await _capture.WaitForExitAsync(); }
+                catch (Exception exitError) when (exitError is Win32Exception or InvalidOperationException or ObjectDisposedException) { }
+            }
+            int exitCode = -1;
+            try { exitCode = _capture.ExitCode; }
+            catch (Exception codeError) when (codeError is Win32Exception or InvalidOperationException or ObjectDisposedException) { }
+            string[] failureLog;
+            lock (_gate)
+            {
+                _errors.Enqueue($"[{DateTimeOffset.UtcNow:O}] ffmpeg-exit={exitCode} killedByRewind={killed} stopRequested={_stopRequested}");
+                failureLog = _errors.ToArray();
+            }
+            try { await File.WriteAllLinesAsync(Path.Combine(_sessionRoot, "capture.log"), failureLog); }
+            catch (Exception logError) when (logError is IOException or UnauthorizedAccessException) { }
         }
     }
 
@@ -400,56 +612,76 @@ public sealed class DesktopReplaySession : IAsyncDisposable
 
     private void RegisterClosedSegments(Track track)
     {
-        if (!File.Exists(track.Manifest)) return;
-        string text;
-        try
+        lock (track.ManifestGate)
         {
-            using var file = new FileStream(track.Manifest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var reader = new StreamReader(file);
-            text = reader.ReadToEnd();
-        }
-        catch (IOException error) when ((error.HResult & 0xFFFF) is 2 or 32 or 33) { return; }
-        string[] lines = text.Split('\n');
-        foreach (string line in lines[..^1])
-        {
-            string[] values = line.TrimEnd('\r').Split(',');
-            if (values.Length != 3) continue;
-            string name = values[0].Trim('"');
-            if (Path.GetFileName(name) != name || !name.StartsWith("part", StringComparison.Ordinal) ||
-                !int.TryParse(Path.GetFileNameWithoutExtension(name).AsSpan(4), out int sequence))
-                throw new InvalidDataException(Localization.Text("Message.InvalidSegmentList"));
-            if (sequence <= track.LastSequence) continue;
-            if (sequence != track.LastSequence + 1) throw new InvalidDataException(Localization.Text("Message.ASegmentFileIsMissingFromTheHistory"));
-            double start = double.Parse(values[1], CultureInfo.InvariantCulture);
-            double end = double.Parse(values[2], CultureInfo.InvariantCulture);
-            if (sequence == 0)
+            var info = new FileInfo(track.Manifest);
+            if (!info.Exists) return;
+            DateTime writeUtc;
+            long length;
+            try
             {
-                double first = _native[Array.IndexOf(_tracks, track)].FirstFrameSeconds;
-                if (double.IsFinite(first)) start = Math.Max(start, first);
+                writeUtc = info.LastWriteTimeUtc;
+                length = info.Length;
             }
-            track.Buffer.RegisterClosedSegment(new MediaSegment(Path.Combine(track.Root, name), TimeSpan.FromSeconds(start), TimeSpan.FromSeconds(end)));
-            track.LastSequence = sequence;
-            lock (_gate) track.ClosedEnd = end;
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return; }
+            if (length == track.LastManifestLength && writeUtc == track.LastManifestWriteUtc) return;
+
+            string text;
+            try
+            {
+                using var file = new FileStream(track.Manifest, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(file);
+                text = reader.ReadToEnd();
+            }
+            catch (Exception error) when ((error is IOException io && (io.HResult & 0xFFFF) is 2 or 32 or 33) || error is UnauthorizedAccessException) { return; }
+            string[] lines = text.Split('\n');
+            foreach (string line in lines[..^1])
+            {
+                string[] values = line.TrimEnd('\r').Split(',');
+                if (values.Length != 3) continue;
+                string name = values[0].Trim('"');
+                if (Path.GetFileName(name) != name || !name.StartsWith("part", StringComparison.Ordinal) ||
+                    !int.TryParse(Path.GetFileNameWithoutExtension(name).AsSpan(4), out int sequence))
+                    throw new InvalidDataException(Localization.Text("Message.InvalidSegmentList"));
+                if (sequence <= track.LastSequence) continue;
+                if (sequence != track.LastSequence + 1) throw new InvalidDataException(Localization.Text("Message.ASegmentFileIsMissingFromTheHistory"));
+                double start = double.Parse(values[1], CultureInfo.InvariantCulture);
+                double end = double.Parse(values[2], CultureInfo.InvariantCulture);
+                if (sequence == 0)
+                {
+                    double first = _native[Array.IndexOf(_tracks, track)].FirstFrameSeconds;
+                    if (double.IsFinite(first)) start = Math.Max(start, first);
+                }
+                track.Buffer.RegisterClosedSegment(new MediaSegment(Path.Combine(track.Root, name), TimeSpan.FromSeconds(start), TimeSpan.FromSeconds(end)));
+                track.LastSequence = sequence;
+                lock (_gate) track.ClosedEnd = end;
+            }
+            track.LastManifestWriteUtc = writeUtc;
+            track.LastManifestLength = length;
         }
     }
 
     public async Task StopAsync()
     {
-        await _stopGate.WaitAsync();
+        try { await _stopGate.WaitAsync(); }
+        catch (ObjectDisposedException) { return; }
         try
         {
-            if (_stopped) return;
-            bool preserveBuffer;
-            lock (_gate) preserveBuffer = _error is not null;
+            lock (_gate) { if (_stopped) return; }
             _stopRequested = true;
             await Task.WhenAll(_native.Select(native => native.StopAsync()));
-            if (!_capture.HasExited)
+            if (!IsCaptureExited())
             {
-                try { await _capture.StandardInput.WriteLineAsync("q"); await _capture.StandardInput.FlushAsync(); }
-                catch (IOException) { }
+                await TryWriteQuitAsync();
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 try { await _capture.WaitForExitAsync(deadline.Token); }
-                catch (OperationCanceledException) { _capture.Kill(entireProcessTree: true); await _capture.WaitForExitAsync(); }
+                catch (OperationCanceledException)
+                {
+                    CaptureProcesses.TryKill(_capture);
+                    try { await _capture.WaitForExitAsync(); }
+                    catch (Exception exitError) when (exitError is Win32Exception or InvalidOperationException or ObjectDisposedException) { }
+                }
+                catch (Exception exitError) when (exitError is Win32Exception or InvalidOperationException or ObjectDisposedException) { }
             }
             await _watcher;
             if (_audio is not null) await _audio.DisposeAsync();
@@ -459,8 +691,15 @@ public sealed class DesktopReplaySession : IAsyncDisposable
             try { await Task.WhenAll(saves); }
             catch (Exception error) { lock (_gate) _error ??= error.Message; }
             await Task.WhenAll(_outputReader, _errorReader);
-            try { await File.WriteAllLinesAsync(Path.Combine(_sessionRoot, "capture.log"), _errors); }
-            catch (IOException error) { lock (_gate) _error ??= error.Message; }
+            bool preserveBuffer;
+            string[] captureLog;
+            lock (_gate)
+            {
+                preserveBuffer = _error is not null;
+                captureLog = _errors.ToArray();
+            }
+            try { await File.WriteAllLinesAsync(Path.Combine(_sessionRoot, "capture.log"), captureLog); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { lock (_gate) _error ??= error.Message; }
             // После обрыва закрытые сегменты остаются доступны для восстановления записи.
             if (!preserveBuffer)
             {
@@ -470,22 +709,42 @@ public sealed class DesktopReplaySession : IAsyncDisposable
                     string relative = Path.GetRelativePath(track.Root, Path.GetFullPath(file));
                     if (Path.GetFileName(relative) != relative) throw new IOException(Localization.Text("Message.ThePathIsOutsideTheSessionDirectory"));
                     try { File.Delete(file); }
-                    catch (IOException) { }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
                 }
             }
+            long remainingBytes = preserveBuffer ? MeasureBufferBytes() : MeasureDiskBufferBytes();
             lock (_gate)
             {
-                _bufferBytes = MeasureBufferBytes();
+                _bufferBytes = remainingBytes;
                 _closedEnd = 0;
+                _stopped = true;
             }
-            _stopped = true;
         }
-        finally { _stopGate.Release(); }
+        finally { try { _stopGate.Release(); } catch (ObjectDisposedException) { } }
     }
 
-    public async ValueTask DisposeAsync() { try { await StopAsync(); } finally { foreach (NativeCaptureBridge native in _native) await native.DisposeAsync(); _capture.Dispose(); } }
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { await StopAsync(); }
+        finally
+        {
+            if (_audio is not null)
+            {
+                try { await _audio.DisposeAsync(); } catch (Exception) { }
+            }
+            foreach (NativeCaptureBridge native in _native)
+            {
+                try { await native.DisposeAsync(); } catch (Exception) { }
+            }
+            try { _capture.Dispose(); } catch (Exception) { }
+            try { _stopGate.Dispose(); } catch (Exception) { }
+        }
+    }
 
-    private long MeasureBufferBytes()
+    private long MeasureBufferBytes() => _tracks.Sum(track => track.Buffer.TotalBytes);
+
+    private long MeasureDiskBufferBytes()
     {
         long bytes = 0;
         foreach (Track track in _tracks)

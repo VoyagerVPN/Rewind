@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media.Animation;
@@ -33,7 +34,10 @@ public partial class OverlayWindow
             await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
             Task[] readyImages = _galleryWarmLoads.Where(task => !task.IsCompleted).ToArray();
             if (readyImages.Length > 0)
-                await Task.WhenAny(Task.WhenAll(readyImages), Task.Delay(80));
+            {
+                try { await Task.WhenAll(readyImages).WaitAsync(TimeSpan.FromMilliseconds(80)); }
+                catch (TimeoutException) { }
+            }
             if (version != _nativeOpeningVersion || _closing || !IsVisible) return;
             ShowNativeOpening();
         }
@@ -52,16 +56,25 @@ public partial class OverlayWindow
     private void CancelNativeOpening()
     {
         ++_nativeOpeningVersion;
+        ReleaseNativePrintBuffer();
         SetOpeningCloaked(false);
+    }
+
+    private void ReleaseNativePrintBuffer()
+    {
+        byte[]? pixels = _nativePrintPixels;
+        _nativePrintPixels = null;
+        if (pixels is not null) ArrayPool<byte>.Shared.Return(pixels);
     }
 
     private void SetOpeningCloaked(bool value)
     {
         // Даём WPF подготовить первый кадр, не показывая целое окно перед системным выездом.
         nint handle = new WindowInteropHelper(this).Handle;
-        if (handle == 0) return;
+        if (handle == 0 || !Native.IsWindow(handle)) return;
         int cloak = value ? 1 : 0;
-        Marshal.ThrowExceptionForHR(DwmSetWindowAttribute(handle, 13, ref cloak, sizeof(int)));
+        int hr = DwmSetWindowAttribute(handle, 13, ref cloak, sizeof(int));
+        if (hr < 0) _telemetry.Event("native-cloak-error", new { value, hresult = $"0x{hr:X8}" });
     }
 
     private void ShowNativeOpening()
@@ -69,6 +82,7 @@ public partial class OverlayWindow
         using var timing = _telemetry.Measure("native-opening");
         if (!SystemParameters.ClientAreaAnimation) return;
         nint handle = new WindowInteropHelper(this).Handle;
+        if (handle == 0 || !Native.IsWindow(handle)) return;
         UpdateLayout();
         PrepareNativePrint();
         try
@@ -80,7 +94,7 @@ public partial class OverlayWindow
             _telemetry.Event("native-opening", new { shown, error = shown ? 0 : Marshal.GetLastWin32Error() });
             if (!shown) Native.ShowWindow(handle, 8);
         }
-        finally { _nativePrintPixels = null; }
+        finally { ReleaseNativePrintBuffer(); }
     }
 
     private void PrepareNativePrint()
@@ -93,10 +107,19 @@ public partial class OverlayWindow
         int height = Math.Max(1, (int)Math.Round(ActualHeight * scale));
         var frame = new RenderTargetBitmap(width, height, 96 * scale, 96 * scale, PixelFormats.Pbgra32);
         frame.Render((Visual)Content);
-        byte[] pixels = new byte[width * height * 4];
-        frame.CopyPixels(pixels, width * 4, 0);
-        _nativePrintPixels = pixels;
-        _nativePrintInfo = new PrintBitmapInfo { Size = (uint)Marshal.SizeOf<PrintBitmapInfo>(), Width = width, Height = -height, Planes = 1, BitCount = 32 };
+        ReleaseNativePrintBuffer();
+        byte[] pixels = ArrayPool<byte>.Shared.Rent(width * height * 4);
+        try
+        {
+            frame.CopyPixels(pixels, width * 4, 0);
+            _nativePrintPixels = pixels;
+            _nativePrintInfo = new PrintBitmapInfo { Size = (uint)Marshal.SizeOf<PrintBitmapInfo>(), Width = width, Height = -height, Planes = 1, BitCount = 32 };
+        }
+        catch
+        {
+            ArrayPool<byte>.Shared.Return(pixels);
+            throw;
+        }
     }
 
     private bool PrintNativeClient(nint deviceContext)

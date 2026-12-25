@@ -1,45 +1,55 @@
-using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Windows.Threading;
 
 namespace Rewind.Preview;
 
 internal sealed class OutsideClickWatcher : IDisposable
 {
-    private readonly HookCallback _callback;
-    private nint _hook;
+    private readonly LowLevelHookLoop _loop;
+    private int _disposed;
 
-    public OutsideClickWatcher(nint panel, Action outside)
+    public OutsideClickWatcher(nint panel, Dispatcher dispatcher, Action outside)
     {
-        _callback = (code, message, data) =>
+        _loop = new LowLevelHookLoop(14, "Rewind mouse hook", (code, message, data) =>
         {
-            if (code >= 0 && (long)message is 0x0201 or 0x0204 or 0x0207 or 0x020B)
+            try
             {
-                Native.Point point = Marshal.PtrToStructure<Native.Point>(data);
-                nint hit = Native.GetAncestor(Native.WindowFromPoint(point), 2);
-                bool owned = false;
-                // Выпадающие меню и файловый диалог принадлежат панели, даже когда выходят за её края.
-                for (int depth = 0; hit != 0 && depth < 16; depth++, hit = GetWindow(hit, 4))
-                    if (hit == panel) { owned = true; break; }
-                if (!owned) outside();
+                if (code >= 0 && Volatile.Read(ref _disposed) == 0 &&
+                    (long)message is 0x0201 or 0x0204 or 0x0207 or 0x020B)
+                {
+                    Native.Point point = new() { X = Marshal.ReadInt32(data), Y = Marshal.ReadInt32(data, sizeof(int)) };
+                    // Никогда не вызываем WindowFromPoint внутри WH_MOUSE_LL: проверяем принадлежность на UI-потоке.
+                    _ = dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
+                    {
+                        if (Volatile.Read(ref _disposed) != 0) return;
+                        if (!IsOwnedByPanel(panel, point)) outside();
+                    });
+                }
+            }
+            catch
+            {
+                // Никогда не пробрасываем управляемое исключение через user32.dll.
             }
             // Наблюдаем клик, не блокируя его доставку другому приложению.
-            return CallNextHookEx(0, code, message, data);
-        };
-        _hook = SetWindowsHookEx(14, _callback, GetModuleHandle(null), 0);
-        if (_hook == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return LowLevelHookLoop.CallNext(code, message, data);
+        });
+    }
+
+    private static bool IsOwnedByPanel(nint panel, Native.Point point)
+    {
+        if (panel == 0 || !Native.IsWindow(panel)) return true;
+        nint window = Native.WindowFromPoint(point);
+        if (window == 0) return false;
+        nint hit = Native.GetAncestor(window, 2);
+        // Выпадающие меню и файловый диалог принадлежат панели, даже когда выходят за её края.
+        for (int depth = 0; hit != 0 && depth < 16; depth++, hit = Native.GetWindow(hit, 4))
+            if (hit == panel) return true;
+        return false;
     }
 
     public void Dispose()
     {
-        if (_hook == 0) return;
-        UnhookWindowsHookEx(_hook); _hook = 0;
-        GC.KeepAlive(_callback);
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _loop.Dispose();
     }
-
-    private delegate nint HookCallback(int code, nint message, nint data);
-    [DllImport("user32.dll", EntryPoint = "SetWindowsHookExW", SetLastError = true)] private static extern nint SetWindowsHookEx(int type, HookCallback callback, nint module, uint thread);
-    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool UnhookWindowsHookEx(nint hook);
-    [DllImport("user32.dll")] private static extern nint CallNextHookEx(nint hook, int code, nint message, nint data);
-    [DllImport("user32.dll")] private static extern nint GetWindow(nint window, uint command);
-    [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", CharSet = CharSet.Unicode)] private static extern nint GetModuleHandle(string? name);
 }

@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Rewind.Core/Rewind.Core.csproj" />
+    <Project Path="src/ReplayUi/ReplayUi.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ReplayUiChecks/ReplayUiChecks.csproj" />
+    <Project Path="tests/LocalizationUiChecks/LocalizationUiChecks.csproj" />
+  </Folder>
+</Solution>

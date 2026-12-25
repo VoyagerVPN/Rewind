@@ -2,24 +2,76 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 
-function createBuildIdentity(root, now = new Date()) {
+const SOURCE_INCLUDE = [
+  'src',
+  'installer',
+  'build',
+  'licenses',
+  'version.json',
+  'LICENSE',
+  'THIRD_PARTY_NOTICES.md',
+  'Directory.Build.props',
+];
+const IGNORED_DIRS = new Set([
+  '.cache', '.temp', '.lab', '.git', '.tgrep', '.codex', '.vs',
+  'bin', 'obj', 'node_modules', 'tools', 'experiments', 'docs', 'NVIDIA Corporation',
+]);
+const compareBytes = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function isIgnoredFile(name) {
+  return name === '.env' || name.startsWith('.env.') || name.startsWith('.socraticode') ||
+    name.endsWith('.log') || name.endsWith('.pdb');
+}
+
+function resolveBuildDate(now) {
+  if (now instanceof Date) return now;
+  const epoch = process.env.SOURCE_DATE_EPOCH;
+  if (epoch !== undefined && epoch !== '') {
+    if (!/^\d+$/.test(epoch)) throw new Error('Invalid SOURCE_DATE_EPOCH: ' + epoch);
+    return new Date(Number(epoch) * 1000);
+  }
+  return new Date();
+}
+
+function createBuildIdentity(root, now) {
+  const buildDate = resolveBuildDate(now);
   const { version, channel } = JSON.parse(fs.readFileSync(path.join(root, 'version.json'), 'utf8'));
   if (!/^\d+\.\d+\.\d+$/.test(version) || version.split('.').some(n => Number(n) > 65535) || !/^[a-z]+$/.test(channel))
     throw new Error('Invalid Rewind version.json');
   const source = crypto.createHash('sha256');
+  function hashFile(file) {
+    source.update(path.relative(root, file).replaceAll('\\', '/') + '\0').update(fs.readFileSync(file)).update('\0');
+  }
   function visit(directory) {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, 'en'))) {
-      if (['.cache', '.git', '.tgrep', 'bin', 'obj', 'node_modules'].includes(entry.name)) continue;
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((a, b) => compareBytes(a.name, b.name))) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
       const file = path.join(directory, entry.name);
       if (entry.isDirectory()) visit(file);
-      else if (entry.isFile()) source.update(path.relative(root, file).replaceAll('\\', '/') + '\0').update(fs.readFileSync(file)).update('\0');
+      else if (entry.isFile() && !isIgnoredFile(entry.name)) hashFile(file);
     }
   }
-  visit(root);
+  if (fs.existsSync(path.join(root, 'src'))) {
+    for (const name of [...SOURCE_INCLUDE].sort(compareBytes)) {
+      const target = path.join(root, name);
+      if (!fs.existsSync(target)) continue;
+      const stat = fs.lstatSync(target);
+      if (stat.isDirectory()) visit(target);
+      else if (stat.isFile()) hashFile(target);
+    }
+  } else {
+    visit(root);
+  }
   const sourceSha256 = source.digest('hex');
-  const buildId = now.toISOString().replace(/[-:.]/g, '');
-  return { version, channel, buildId, builtUtc: now.toISOString(), sourceSha256,
-    fileVersion: version + '.0', informationalVersion: `${version}-${channel}.${buildId}+${sourceSha256.slice(0, 12)}` };
+  const buildId = buildDate.toISOString().replace(/[-:.]/g, '');
+  return {
+    version,
+    channel,
+    buildId,
+    builtUtc: buildDate.toISOString(),
+    sourceSha256,
+    fileVersion: version + '.0',
+    informationalVersion: `${version}-${channel}.${buildId}+${sourceSha256.slice(0, 12)}`,
+  };
 }
 
 function prepareBuildIdentity(root) {

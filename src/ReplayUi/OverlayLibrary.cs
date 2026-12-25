@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.IO;
 using System.Text.Json;
 using System.Windows;
@@ -17,17 +19,59 @@ public partial class OverlayWindow
     private LibraryEntry[] _libraryEntries = [];
     private bool _libraryReady, _libraryVisible, _updatingLibrary;
     private bool _catalogApplyQueued;
-    private sealed record GalleryLayoutState(bool Library, bool List, int Grouping, int Sort, double Width, DateTime Today, string Sessions);
+    private sealed record GalleryLayoutState(string Language, bool Library, bool List, int Grouping, int Sort, double Width, DateTime Today);
+    private sealed record GallerySessionState(string Application, DateTime StartedUtc, DateTime LastSavedUtc, bool Estimated);
     private sealed record GalleryItemState(string File, string Title, string Game, DateTime Date, DateTime? Modified, long Bytes,
-        double Duration, double Fps, string Thumbnail, string? Event, string? Session, DateTime? SessionStart, string Screens, string Audio);
+        double Duration, double Fps, string Thumbnail, string? Event, string? Session, DateTime? SessionStart,
+        string[] Screens, string?[] Audio, bool EmbeddedSystemAudio, string[]? EmbeddedAudioSources)
+    {
+        public bool Equals(GalleryItemState? other)
+        {
+            if (ReferenceEquals(this, other)) return true;
+            if (other is null) return false;
+            return File == other.File
+                && Title == other.Title
+                && Game == other.Game
+                && Date == other.Date
+                && Modified == other.Modified
+                && Bytes == other.Bytes
+                && Duration.Equals(other.Duration)
+                && Fps.Equals(other.Fps)
+                && Thumbnail == other.Thumbnail
+                && Event == other.Event
+                && Session == other.Session
+                && SessionStart == other.SessionStart
+                && EmbeddedSystemAudio == other.EmbeddedSystemAudio
+                && Screens.AsSpan().SequenceEqual(other.Screens)
+                && Audio.AsSpan().SequenceEqual(other.Audio)
+                && (EmbeddedAudioSources is null ? other.EmbeddedAudioSources is null : other.EmbeddedAudioSources is not null && EmbeddedAudioSources.AsSpan().SequenceEqual(other.EmbeddedAudioSources));
+        }
+
+        public override int GetHashCode()
+        {
+            HashCode hash = new();
+            hash.Add(File); hash.Add(Title); hash.Add(Game); hash.Add(Date); hash.Add(Modified); hash.Add(Bytes);
+            hash.Add(Duration); hash.Add(Fps); hash.Add(Thumbnail); hash.Add(Event); hash.Add(Session); hash.Add(SessionStart);
+            hash.Add(EmbeddedSystemAudio); hash.Add(Screens.Length); hash.Add(Audio.Length); hash.Add(EmbeddedAudioSources?.Length ?? -1);
+            return hash.ToHashCode();
+        }
+    }
     private GalleryLayoutState? _lastGalleryLayout;
+    private GallerySessionState[]? _lastGallerySessions;
     private GalleryItemState[]? _lastGalleryItems;
     private int _libraryPage, _renderVersion;
     private CancellationTokenSource? _scanCancellation, _previewCancellation;
     private DispatcherTimer? _librarySaveTimer;
+    private DispatcherTimer? _librarySearchTimer;
     private DispatcherTimer? _catalogRefreshTimer;
     private const int LibraryPageSize = 30;
     private bool _galleryReflowPending;
+    private static readonly JsonSerializerOptions LibraryPreferencesJson = new() { WriteIndented = true };
+    private static readonly ConcurrentDictionary<Color, SolidColorBrush> FrozenBrushes = new();
+    private static readonly SolidColorBrush WarningBadgeBrush = FrozenBrush(Color.FromRgb(229, 181, 74));
+    private static readonly SolidColorBrush DurationBadgeBackground = FrozenBrush(Color.FromArgb(225, 20, 20, 20));
+    private static SolidColorBrush CreateFrozenBrush(Color color) { var brush = new SolidColorBrush(color); brush.Freeze(); return brush; }
+    private static SolidColorBrush FrozenBrush(Color color) => FrozenBrushes.GetOrAdd(color, CreateFrozenBrush);
     private readonly List<(string[] Files, WeakReference<FrameworkElement> Icon)> _healthBadges = [];
     private sealed record GalleryPreview(long Bytes, DateTime? Modified, BitmapSource Image);
     private readonly Dictionary<string, GalleryPreview> _galleryPreviews = new(StringComparer.OrdinalIgnoreCase);
@@ -56,6 +100,9 @@ public partial class OverlayWindow
         RefreshLibraryLanguageOptions();
         _librarySaveTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(300) };
         _librarySaveTimer.Tick += (_, _) => SaveLibraryPreferences();
+        _librarySearchTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(180) };
+        _librarySearchTimer.Tick += (_, _) => { _librarySearchTimer.Stop(); if (!_closing) RenderGallery(); };
+        Closed += (_, _) => _librarySearchTimer?.Stop();
         _libraryReady = true;
         _catalogRefreshTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(700) };
         _catalogRefreshTimer.Tick += async (_, _) => { _catalogRefreshTimer.Stop(); if (!_closing) await RefreshCatalogAsync(); };
@@ -68,6 +115,7 @@ public partial class OverlayWindow
             string status = progress.Complete ? progress.Warning ?? "" : Localization.Format("Format.CatalogProgress", progress.Files);
             LibraryMessage.Text = StorageUsageMessage.Text = status;
         });
+        _ = _libraryIndex.LoadCatalogAsync();
         ApplyCatalogSnapshot();
         _catalogRefreshTimer.Start();
     }
@@ -90,21 +138,36 @@ public partial class OverlayWindow
     private void SaveLibraryPreferences()
     {
         _librarySaveTimer?.Stop();
+        string? temporary = null;
         try
         {
+            Directory.CreateDirectory(_diagnostics);
             string file = Path.Combine(_diagnostics, "library-settings.json");
-            File.WriteAllText(file + ".new", JsonSerializer.Serialize(_libraryPreferences, new JsonSerializerOptions { WriteIndented = true }));
-            File.Move(file + ".new", file, true);
+            temporary = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            File.WriteAllText(temporary, JsonSerializer.Serialize(_libraryPreferences, LibraryPreferencesJson));
+            File.Move(temporary, file, true);
+            temporary = null;
         }
-        catch (IOException error) { _telemetry.Event("library-settings-save-error", new { error.Message }); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { _telemetry.Event("library-settings-save-error", new { error.Message }); }
+        finally
+        {
+            if (temporary is not null)
+            {
+                try { if (File.Exists(temporary)) File.Delete(temporary); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            }
+        }
     }
 
     private void QueueLibraryPreferences() { _librarySaveTimer?.Stop(); _librarySaveTimer?.Start(); }
 
-    public async Task OpenLibraryAsync()
+    public Task OpenLibraryAsync() => OpenLibraryAsync(force: false);
+
+    private async Task OpenLibraryAsync(bool force)
     {
         _libraryVisible = true; HomeView.Visibility = SettingsView.Visibility = Visibility.Collapsed;
         LibraryView.Visibility = Visibility.Visible; SettingsLabel.Text = Localization.Text("Message.Back"); SettingsGlyph.Symbol = Wpf.Ui.Controls.SymbolRegular.ArrowLeft24;
+        _librarySearchTimer?.Stop();
         _scanCancellation?.Cancel();
         using var cancellation = new CancellationTokenSource(); _scanCancellation = cancellation;
         ApplyCatalogSnapshot();
@@ -112,14 +175,15 @@ public partial class OverlayWindow
         string[] roots = CatalogRoots();
         try
         {
-            LibraryEntry[] entries = await _libraryIndex.ScanAsync(roots, _clips.ToArray(), cancellation.Token);
+            LibraryEntry[] entries = await _libraryIndex.ScanAsync(roots, _clips.ToArray(), cancellation.Token, force);
             if (_closing || cancellation.IsCancellationRequested) return;
             _libraryEntries = entries; _libraryPage = 0;
+            PruneGalleryPreviews(entries);
             _updatingLibrary = true;
             string? game = (LibraryGames.SelectedItem as LibraryChoice)?.Key;
-            LibraryGames.ItemsSource = new[] { new LibraryChoice(null, Localization.Text("Message.AllGamesAndFolders")) }
-                .Concat(entries.Select(entry => entry.Game).Distinct().Order().Select(name => new LibraryChoice(name, name))).ToArray();
-            LibraryGames.SelectedItem = LibraryGames.Items.Cast<LibraryChoice>().FirstOrDefault(choice => choice.Key == game) ?? LibraryGames.Items[0];
+            LibraryGames.ItemsSource = new[] { new LibraryChoice(null, Localization.Text("Message.AllGames")) }
+                .Concat(entries.Select(entry => entry.Game).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).Select(name => new LibraryChoice(name, name))).ToArray();
+            LibraryGames.SelectedItem = LibraryGames.Items.Cast<LibraryChoice>().FirstOrDefault(choice => string.Equals(choice.Key, game, StringComparison.OrdinalIgnoreCase)) ?? LibraryGames.Items[0];
             LibraryFolders.ItemsSource = new[] { new LibraryChoice(null, Localization.Text("Message.AllLocations")) }
                 .Concat(roots.Select(root => new LibraryChoice(root, root))).ToArray();
             LibraryFolders.SelectedIndex = 0; _updatingLibrary = false;
@@ -149,7 +213,10 @@ public partial class OverlayWindow
         catch (Exception error) { LibraryMessage.Text = error.Message; }
     }
     private async void OnRefreshLibrary(object sender, RoutedEventArgs args)
-    { try { await _libraryIndex.ScanAsync(CatalogRoots(), _clips.ToArray(), CancellationToken.None, true); await OpenLibraryAsync(); } catch (Exception error) { LibraryMessage.Text = Localization.Text("Message.CouldNotRefreshTheLibrary"); _telemetry.Event("library-refresh-error", new { error.Message }); } }
+    {
+        try { await OpenLibraryAsync(force: true); }
+        catch (Exception error) { LibraryMessage.Text = Localization.Text("Message.CouldNotRefreshTheLibrary"); _telemetry.Event("library-refresh-error", new { error.Message }); }
+    }
 
     private string[] CatalogRoots()
     {
@@ -158,20 +225,44 @@ public partial class OverlayWindow
         return roots.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
+    private void PruneGalleryPreviews(LibraryEntry[] entries)
+    {
+        if (_galleryPreviews.Count == 0) return;
+        var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (LibraryEntry entry in entries)
+        {
+            active.Add(entry.Clip.Video);
+            if (entry.Clip.Screens is { Length: > 0 } screens)
+                foreach (Clip screen in screens) active.Add(screen.Video);
+        }
+        bool removed = false;
+        foreach (string key in _galleryPreviews.Keys.ToArray())
+            if (!active.Contains(key)) { _galleryPreviews.Remove(key); removed = true; }
+        if (!removed) return;
+        int remaining = _galleryPreviewOrder.Count;
+        for (int index = 0; index < remaining; index++)
+        {
+            string key = _galleryPreviewOrder.Dequeue();
+            if (_galleryPreviews.ContainsKey(key)) _galleryPreviewOrder.Enqueue(key);
+        }
+    }
+
     private void ApplyCatalogSnapshot()
     {
         _catalogApplyQueued = false;
-        _libraryEntries = _libraryIndex.ReadSnapshot(CatalogRoots(), _clips.ToArray());
+        _libraryEntries = _libraryIndex.ReadSnapshot(CatalogRoots(), _clips.ToArray(), waitForLoad: false);
+        PruneGalleryPreviews(_libraryEntries);
         string? game = (LibraryGames.SelectedItem as LibraryChoice)?.Key;
         string? folder = (LibraryFolders.SelectedItem as LibraryChoice)?.Key;
         _updatingLibrary = true;
-        LibraryGames.ItemsSource = new[] { new LibraryChoice(null, Localization.Text("Message.AllGames")) }.Concat(_libraryEntries.Select(entry => entry.Game).Distinct().Order().Select(name => new LibraryChoice(name, name))).ToArray();
-        LibraryGames.SelectedItem = LibraryGames.Items.Cast<LibraryChoice>().FirstOrDefault(choice => choice.Key == game) ?? LibraryGames.Items[0];
+        LibraryGames.ItemsSource = new[] { new LibraryChoice(null, Localization.Text("Message.AllGames")) }
+            .Concat(_libraryEntries.Select(entry => entry.Game).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).Select(name => new LibraryChoice(name, name))).ToArray();
+        LibraryGames.SelectedItem = LibraryGames.Items.Cast<LibraryChoice>().FirstOrDefault(choice => string.Equals(choice.Key, game, StringComparison.OrdinalIgnoreCase)) ?? LibraryGames.Items[0];
         LibraryFolders.ItemsSource = new[] { new LibraryChoice(null, Localization.Text("Message.AllLocations")) }.Concat(CatalogRoots().Select(root => new LibraryChoice(root, root))).ToArray();
-        LibraryFolders.SelectedItem = LibraryFolders.Items.Cast<LibraryChoice>().FirstOrDefault(choice => choice.Key == folder) ?? LibraryFolders.Items[0];
+        LibraryFolders.SelectedItem = LibraryFolders.Items.Cast<LibraryChoice>().FirstOrDefault(choice => string.Equals(choice.Key, folder, StringComparison.OrdinalIgnoreCase)) ?? LibraryFolders.Items[0];
         _updatingLibrary = false;
         RenderGallery();
-        if (StorageSettings.Visibility == Visibility.Visible) ApplyStorageSnapshot(_libraryEntries);
+        if (StorageSettings.Visibility == Visibility.Visible) ApplyStorageSnapshot();
     }
     private void QueueCatalogSnapshot()
     {
@@ -192,11 +283,19 @@ public partial class OverlayWindow
     private void OnLibraryFilter(object sender, SelectionChangedEventArgs args)
     {
         if (!_libraryReady || _updatingLibrary) return;
+        _librarySearchTimer?.Stop();
         _libraryPage = 0;
         _libraryPreferences = _libraryPreferences with { Sort = Math.Max(0, LibrarySort.SelectedIndex) };
         QueueLibraryPreferences(); RenderGallery();
     }
-    private void OnLibrarySearch(object sender, TextChangedEventArgs args) { if (_libraryReady) { _libraryPage = 0; RenderGallery(); } }
+    private void OnLibrarySearch(object sender, TextChangedEventArgs args)
+    {
+        if (!_libraryReady) return;
+        _libraryPage = 0;
+        if (_librarySearchTimer is null) { RenderGallery(); return; }
+        _librarySearchTimer.Stop();
+        _librarySearchTimer.Start();
+    }
     private void OnRecentSort(object sender, SelectionChangedEventArgs args)
     {
         if (!_libraryReady || _updatingLibrary) return;
@@ -219,12 +318,16 @@ public partial class OverlayWindow
     }
 
     private int GallerySort => _libraryVisible ? _libraryPreferences.Sort : _libraryPreferences.RecentSort;
-    private IEnumerable<LibraryEntry> SortGallery(IEnumerable<LibraryEntry> entries) => GallerySort switch
+    private IEnumerable<LibraryEntry> SortGallery(IEnumerable<LibraryEntry> entries)
     {
-        1 => entries.OrderBy(entry => entry.CreatedUtc), 2 => entries.OrderBy(GalleryTitle, StringComparer.CurrentCultureIgnoreCase),
-        3 => entries.OrderByDescending(entry => entry.Bytes), 4 => entries.OrderByDescending(GalleryTitle, StringComparer.CurrentCultureIgnoreCase),
-        5 => entries.OrderBy(entry => entry.Bytes), _ => entries.OrderByDescending(entry => entry.CreatedUtc)
-    };
+        StringComparer cultureComparer = StringComparer.Create(Localization.Culture, ignoreCase: true);
+        return GallerySort switch
+        {
+            1 => entries.OrderBy(entry => entry.CreatedUtc), 2 => entries.OrderBy(GalleryTitle, cultureComparer),
+            3 => entries.OrderByDescending(entry => entry.Bytes), 4 => entries.OrderByDescending(GalleryTitle, cultureComparer),
+            5 => entries.OrderBy(entry => entry.Bytes), _ => entries.OrderByDescending(entry => entry.CreatedUtc)
+        };
+    }
     private void OnGalleryLayout(object sender, RoutedEventArgs args)
     {
         if (!_libraryReady) return;
@@ -244,7 +347,7 @@ public partial class OverlayWindow
         if (unchanged) return;
         QueueLibraryPreferences(); RenderGallery();
     }
-    private void OnLibraryPage(object sender, RoutedEventArgs args) { _libraryPage += (string)((Button)sender).Tag == "next" ? 1 : -1; RenderGallery(); }
+    private void OnLibraryPage(object sender, RoutedEventArgs args) { _librarySearchTimer?.Stop(); _libraryPage += (string)((Button)sender).Tag == "next" ? 1 : -1; RenderGallery(); }
     private void OnGallerySizeChanged(object sender, SizeChangedEventArgs args)
     {
         if (!_libraryReady || !args.WidthChanged || args.NewSize.Width <= 0 || _galleryReflowPending) return;
@@ -254,7 +357,7 @@ public partial class OverlayWindow
 
     private void CloseLibrary()
     {
-        _libraryVisible = false; _scanCancellation?.Cancel(); LibraryView.Visibility = Visibility.Collapsed;
+        _libraryVisible = false; _librarySearchTimer?.Stop(); _scanCancellation?.Cancel(); LibraryView.Visibility = Visibility.Collapsed;
         HomeView.Visibility = Visibility.Visible; SettingsLabel.Text = Localization.Text("Ui.Settings"); SettingsGlyph.Symbol = Wpf.Ui.Controls.SymbolRegular.Settings24;
         RenderClipCards();
     }
@@ -274,14 +377,14 @@ public partial class OverlayWindow
         {
             string? game = (LibraryGames.SelectedItem as LibraryChoice)?.Key, folder = (LibraryFolders.SelectedItem as LibraryChoice)?.Key;
             string search = LibrarySearch.Text.Trim();
-            entries = _libraryEntries.Where(entry => (game is null || entry.Game == game) && (folder is null || entry.Folder.Equals(folder, StringComparison.OrdinalIgnoreCase)) &&
+            entries = _libraryEntries.Where(entry => (game is null || string.Equals(entry.Game, game, StringComparison.OrdinalIgnoreCase)) && (folder is null || entry.Folder.Equals(folder, StringComparison.OrdinalIgnoreCase)) &&
                 (search.Length == 0 || (entry.Clip.Title + " " + entry.Game).Contains(search, StringComparison.OrdinalIgnoreCase)));
             entries = SortGallery(entries);
             LibraryEntry[] all = entries.ToArray();
             int pages = Math.Max(1, (int)Math.Ceiling(all.Length / (double)LibraryPageSize));
             _libraryPage = Math.Clamp(_libraryPage, 0, pages - 1);
             LibraryCount.Text = Localization.Count("Replay", all.Length);
-            LibraryPageText.Text = $"{_libraryPage + 1} / {pages}";
+            LibraryPageText.Text = string.Format(Localization.Culture, "{0} / {1}", _libraryPage + 1, pages);
             LibraryPrevious.IsEnabled = _libraryPage > 0; LibraryNext.IsEnabled = _libraryPage + 1 < pages;
             entries = all.Skip(_libraryPage * LibraryPageSize).Take(LibraryPageSize); destination = LibraryItems;
         }
@@ -307,36 +410,40 @@ public partial class OverlayWindow
             }
         }
         LibraryEntry[] visibleEntries = entries.ToArray();
-        string sessionHeaders = !_libraryVisible && _libraryPreferences.RecentGrouping == 2
-            ? JsonSerializer.Serialize(ReplaySessions.Group(_libraryEntries).Select(session => new { session.Application, session.StartedUtc, session.LastSavedUtc, session.Estimated })) : "";
-        var layout = new GalleryLayoutState(_libraryVisible, _libraryPreferences.ListView, _libraryPreferences.RecentGrouping, GallerySort, Math.Round(width, 2), DateTime.Now.Date, sessionHeaders);
+        ReplaySessionGroup[]? sessionGroups = !_libraryVisible && _libraryPreferences.RecentGrouping == 2 ? ReplaySessions.Group(_libraryEntries) : null;
+        GallerySessionState[] sessionStates = sessionGroups is null
+            ? []
+            : sessionGroups.Select(session => new GallerySessionState(session.Application, session.StartedUtc, session.LastSavedUtc, session.Estimated)).ToArray();
+        var layout = new GalleryLayoutState(Localization.Language, _libraryVisible, _libraryPreferences.ListView, _libraryPreferences.RecentGrouping, GallerySort, Math.Round(width, 2), DateTime.Now.Date);
         GalleryItemState[] items = visibleEntries.Select(entry => new GalleryItemState(entry.Clip.Video, entry.Clip.Title, entry.Game, entry.CreatedUtc, entry.ModifiedUtc,
             entry.Bytes, entry.Clip.Duration, entry.Clip.Fps, entry.Clip.Thumbnail, entry.Clip.EventId, entry.Clip.SessionId, entry.Clip.SessionStartedUtc,
-            string.Join('|', (entry.Clip.Screens ?? [entry.Clip]).Select(screen => screen.Video)),
-            JsonSerializer.Serialize(new { entry.Clip.Audio, entry.Clip.EmbeddedSystemAudio, entry.Clip.EmbeddedAudioSources }))).ToArray();
+            (entry.Clip.Screens ?? [entry.Clip]).Select(screen => screen.Video).ToArray(),
+            entry.Clip.Audio, entry.Clip.EmbeddedSystemAudio, entry.Clip.EmbeddedAudioSources)).ToArray();
         // Сверка каталога и повторный layout не должны срывать загрузку уже видимых превью.
-        if (_lastGalleryLayout == layout && _lastGalleryItems is not null && _lastGalleryItems.SequenceEqual(items) &&
+        if (_lastGalleryLayout == layout &&
+            _lastGallerySessions is not null && _lastGallerySessions.SequenceEqual(sessionStates) &&
+            _lastGalleryItems is not null && _lastGalleryItems.SequenceEqual(items) &&
             _previewCancellation is { IsCancellationRequested: false }) return;
-        _lastGalleryLayout = layout; _lastGalleryItems = items;
+        _lastGalleryLayout = layout; _lastGallerySessions = sessionStates; _lastGalleryItems = items;
         _previewCancellation?.Cancel(); _previewCancellation?.Dispose(); _previewCancellation = new();
         int version = ++_renderVersion;
         destination.Children.Clear(); entries = visibleEntries;
         if (!_libraryVisible)
         {
-            if (_libraryPreferences.RecentGrouping == 2)
+            if (_libraryPreferences.RecentGrouping == 2 && sessionGroups is not null)
             {
                 var visible = entries.Select(entry => entry.Clip.Video).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                ReplaySessionGroup[] sessions = ReplaySessions.Group(_libraryEntries);
-                foreach (ReplaySessionGroup session in _libraryPreferences.RecentSort == 1 ? sessions.Reverse() : sessions)
+                foreach (ReplaySessionGroup session in _libraryPreferences.RecentSort == 1 ? sessionGroups.Reverse() : sessionGroups)
                 {
                     LibraryEntry[] members = session.Entries.Where(entry => visible.Contains(entry.Clip.Video)).ToArray();
                     if (members.Length == 0) continue;
                     var block = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
                     System.Windows.Automation.AutomationProperties.SetName(block, Localization.Text("Message.ReplaySession"));
                     block.Children.Add(new TextBlock { Text = session.Application, FontSize = 13, FontWeight = FontWeights.SemiBold, Margin = new Thickness(4, 0, 0, 5), TextTrimming = TextTrimming.CharacterEllipsis, ToolTip = session.Application });
-                    var culture = Localization.Culture;
-                    string timeFormat = session.StartedUtc.ToLocalTime().Year == DateTime.Now.Year && session.LastSavedUtc.ToLocalTime().Year == DateTime.Now.Year ? "d MMM, HH:mm" : "d MMM yyyy, HH:mm";
-                    string details = (session.Estimated ? "≈ " : "") + session.StartedUtc.ToLocalTime().ToString(timeFormat, culture) + " — " + session.LastSavedUtc.ToLocalTime().ToString(timeFormat, culture);
+                    DateTime startedLocal = session.StartedUtc.ToLocalTime();
+                    DateTime lastSavedLocal = session.LastSavedUtc.ToLocalTime();
+                    bool includeYear = startedLocal.Year != DateTime.Now.Year || lastSavedLocal.Year != DateTime.Now.Year;
+                    string details = (session.Estimated ? "≈ " : "") + FormatSessionTimestamp(startedLocal, includeYear) + " — " + FormatSessionTimestamp(lastSavedLocal, includeYear);
                     block.Children.Add(new TextBlock { Text = details, FontSize = 11, Foreground = (Brush)FindResource("Muted"), Margin = new Thickness(4, 0, 0, 12), TextWrapping = TextWrapping.Wrap,
                         ToolTip = session.Estimated ? Localization.Text("Message.ApproximateSessionGapsOfUpTo90MinutesBetweenReplays") : Localization.Text("Message.FromApplicationLaunchToTheLastSavedReplay") });
                     var cards = new WrapPanel();
@@ -381,8 +488,32 @@ public partial class OverlayWindow
     private static string RecentDateTitle(DateTime date)
     {
         DateTime today = DateTime.Now.Date;
-        return date == today ? Localization.Text("Message.Today") : date == today.AddDays(-1) ? Localization.Text("Message.Yesterday") :
-            date.ToString(date.Year == today.Year ? "d MMMM" : "d MMMM yyyy", Localization.Culture);
+        if (date == today) return Localization.Text("Message.Today");
+        if (date == today.AddDays(-1)) return Localization.Text("Message.Yesterday");
+        string format = Localization.Language == "ru"
+            ? (date.Year == today.Year ? "d MMMM" : "d MMMM yyyy")
+            : (date.Year == today.Year ? "MMMM d" : "MMMM d, yyyy");
+        return date.ToString(format, Localization.Culture);
+    }
+
+    internal static string FormatSessionTimestamp(DateTime local, bool includeYear)
+    {
+        CultureInfo culture = Localization.Culture;
+        if (Localization.Language == "ru")
+            return local.ToString(includeYear ? "d MMM yyyy, HH:mm" : "d MMM, HH:mm", culture);
+        return local.ToString(includeYear ? "MMM d, yyyy" : "MMM d", culture) + ", " + local.ToString("t", culture);
+    }
+
+    internal static string FormatClipTime(DateTime local) => local.ToString("t", Localization.Culture);
+
+    internal static string FormatClipDateTime(DateTime local, bool compact = false)
+    {
+        CultureInfo culture = Localization.Culture;
+        if (Localization.Language == "ru")
+            return local.ToString(compact ? "dd.MM HH:mm" : "dd.MM · HH:mm", culture);
+        return compact
+            ? local.ToString("MM/dd h:mm tt", culture)
+            : local.ToString("MMM d", culture) + " · " + local.ToString("t", culture);
     }
 
     private Button LibraryCard(LibraryEntry entry, double width, bool list, int version, CancellationToken cancellation)
@@ -407,14 +538,14 @@ public partial class OverlayWindow
         var duration = new TextBlock { Text = clip.Duration > 0 ? MediaDuration(clip.Duration) : "…", Foreground = Brushes.White, FontSize = 12 };
         System.Windows.Automation.AutomationProperties.SetName(duration, Localization.Text("Message.ReplayDuration"));
         var warning = new Wpf.Ui.Controls.SymbolIcon { Symbol = Wpf.Ui.Controls.SymbolRegular.Warning24, FontSize = 12,
-            Foreground = new SolidColorBrush(Color.FromRgb(229, 181, 74)), VerticalAlignment = VerticalAlignment.Center,
+            Foreground = WarningBadgeBrush, VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 0, 4, 0), Visibility = Visibility.Collapsed, ToolTip = Localization.Text("Message.PlaybackErrorsHaveOccurredInThisRecording") };
         System.Windows.Automation.AutomationProperties.SetName(warning, Localization.Text("Ui.ErrorsFoundInTheRecording"));
         _healthBadges.RemoveAll(badge => !badge.Icon.TryGetTarget(out _));
         _healthBadges.Add(((clip.Screens ?? [clip]).Select(screen => screen.Video).ToArray(), new(warning)));
         var durationBadge = new StackPanel { Orientation = Orientation.Horizontal };
         durationBadge.Children.Add(warning); durationBadge.Children.Add(duration);
-        preview.Children.Add(new Border { Child = durationBadge, Background = new SolidColorBrush(Color.FromArgb(225, 20, 20, 20)),
+        preview.Children.Add(new Border { Child = durationBadge, Background = DurationBadgeBackground,
             HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Padding = new Thickness(5, 2, 5, 2), Margin = new Thickness(5) });
         if (clip.Screens is { Length: > 1 }) preview.Children.Add(new Border { Child = new TextBlock { Text = Localization.Count("Screen", clip.Screens.Length), FontSize = 11 },
             Background = (Brush)FindResource("Raised"), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Padding = new Thickness(5, 2, 5, 2), Margin = new Thickness(5) });
@@ -422,14 +553,15 @@ public partial class OverlayWindow
         var labels = new StackPanel { Margin = list ? new Thickness(0, 0, 8, 0) : new Thickness(0, 9, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         string title = _libraryVisible ? GalleryTitle(entry) : entry.Game;
         labels.Children.Add(new TextBlock { Text = title, FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
-        if (!list) labels.Children.Add(new TextBlock { Text = entry.CreatedUtc.ToLocalTime().ToString(!_libraryVisible && _libraryPreferences.RecentGrouping == 0 ? "HH:mm" : "dd.MM · HH:mm"), FontSize = 12, Foreground = (Brush)FindResource("Muted"), Margin = new Thickness(0, 4, 0, 0) });
+        DateTime createdLocal = entry.CreatedUtc.ToLocalTime();
+        if (!list) labels.Children.Add(new TextBlock { Text = !_libraryVisible && _libraryPreferences.RecentGrouping == 0 ? FormatClipTime(createdLocal) : FormatClipDateTime(createdLocal), FontSize = 12, Foreground = (Brush)FindResource("Muted"), Margin = new Thickness(0, 4, 0, 0) });
         var content = new Grid(); content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         if (list)
         {
             content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(84) }); content.ColumnDefinitions.Add(new ColumnDefinition());
             content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(62) }); content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(88) }); Grid.SetColumn(labels, 1);
             var size = new TextBlock { Text = FormatBytes(entry.Bytes), FontSize = 11, Foreground = (Brush)FindResource("Muted"), VerticalAlignment = VerticalAlignment.Center };
-            var date = new TextBlock { Text = entry.CreatedUtc.ToLocalTime().ToString("dd.MM HH:mm"), FontSize = 11, Foreground = (Brush)FindResource("Muted"), VerticalAlignment = VerticalAlignment.Center };
+            var date = new TextBlock { Text = FormatClipDateTime(createdLocal, compact: true), FontSize = 11, Foreground = (Brush)FindResource("Muted"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
             Grid.SetColumn(size, 2); Grid.SetColumn(date, 3); content.Children.Add(size); content.Children.Add(date);
         }
         else { content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); Grid.SetRow(labels, 1); }
@@ -460,7 +592,7 @@ public partial class OverlayWindow
                 if (!_galleryPreviews.ContainsKey(clip.Video)) _galleryPreviewOrder.Enqueue(clip.Video);
                 _galleryPreviews[clip.Video] = new(entry.Bytes, entry.ModifiedUtc, bitmap);
                 // 48 изображений по 480 px: кэш ограничен и не растёт вместе со всем архивом.
-                while (_galleryPreviews.Count > 48) _galleryPreviews.Remove(_galleryPreviewOrder.Dequeue());
+                while (_galleryPreviews.Count > 48 && _galleryPreviewOrder.Count > 0) _galleryPreviews.Remove(_galleryPreviewOrder.Dequeue());
                 if (version != _renderVersion || cancellation.IsCancellationRequested) return;
                 ShowPreview(bitmap);
             }
@@ -484,9 +616,16 @@ public partial class OverlayWindow
         {
             try
             {
-                foreach (Clip screen in clip.Screens is { Length: > 1 } screens ? screens : [clip])
+                Clip[] screens = clip.Screens is { Length: > 1 } multi ? multi : [clip];
+                foreach (Clip screen in screens)
                 {
-                    PlaybackHealth health = await _playbackHealth.ReadAsync(screen.Video, cancellation);
+                    PlaybackHealth health;
+                    if (screens.Length == 1)
+                        health = await _playbackHealth.ReadAsync(entry.Clip.Video, entry.Bytes, entry.ModifiedUtc ?? entry.CreatedUtc, cancellation);
+                    else if (_libraryIndex.FindByPath(screen.Video) is LibraryEntry screenEntry)
+                        health = await _playbackHealth.ReadAsync(screenEntry.Clip.Video, screenEntry.Bytes, screenEntry.ModifiedUtc ?? screenEntry.CreatedUtc, cancellation);
+                    else
+                        health = await _playbackHealth.ReadAsync(screen.Video, cancellation);
                     if (version != _renderVersion || _closing || cancellation.IsCancellationRequested) return;
                     if (health.Issues.Length == 0) continue;
                     warning.Visibility = Visibility.Visible; break;
@@ -522,7 +661,7 @@ public partial class OverlayWindow
         return button;
     }
 
-    private static string MediaDuration(double seconds) => TimeSpan.FromSeconds(Math.Max(0, seconds)).ToString(seconds >= 3600 ? @"h\:mm\:ss" : @"m\:ss");
+    private static string MediaDuration(double seconds) => TimeSpan.FromSeconds(Math.Max(0, seconds)).ToString(seconds >= 3600 ? @"h\:mm\:ss" : @"m\:ss", CultureInfo.InvariantCulture);
     private static string GalleryTitle(LibraryEntry entry) => Path.GetFileName(entry.Clip.Video);
     internal static string FormatBytes(long bytes) => bytes >= 1L << 30 ? Localization.Format("Format.SizeGb", bytes / (double)(1L << 30)) : bytes >= 1L << 20 ? Localization.Format("Format.SizeMb", bytes / (double)(1L << 20)) : Localization.Format("Format.SizeKb", Math.Ceiling(bytes / 1024d));
 }

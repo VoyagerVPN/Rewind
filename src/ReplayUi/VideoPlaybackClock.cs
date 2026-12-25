@@ -7,19 +7,23 @@ internal sealed class VideoPlaybackClock : IDisposable
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct PowerThrottling { public uint Version, ControlMask, StateMask; }
+    private readonly object _gate = new();
     private bool _requested;
     public bool PrecisionHonored { get; }
-    public VideoPlaybackClock()
+    public VideoPlaybackClock(bool active = true)
     {
         var policy = new PowerThrottling { Version = 1, ControlMask = 4, StateMask = 0 };
         PrecisionHonored = SetProcessInformation(GetCurrentProcess(), 4, ref policy, (uint)Marshal.SizeOf<PowerThrottling>());
-        SetActive(true);
+        if (active) SetActive(true);
     }
     public void SetActive(bool active)
     {
-        if (active == _requested) return;
-        if (active) _requested = TimeBeginPeriod(1) == 0;
-        else { TimeEndPeriod(1); _requested = false; }
+        lock (_gate)
+        {
+            if (active == _requested) return;
+            if (active) _requested = TimeBeginPeriod(1) == 0;
+            else { _ = TimeEndPeriod(1); _requested = false; }
+        }
     }
     public void Dispose() => SetActive(false);
     [DllImport("kernel32.dll")] private static extern nint GetCurrentProcess();

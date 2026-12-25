@@ -38,8 +38,22 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
                 warmup.submit(context.Get(),image.Get(),i,120);warmup.waitIdle();
                 if(received!=i+1)throw std::runtime_error("FAIL: warmup returned between input release and packet publication");
             }
+            bool prepareThrew=false;
+            try{warmup.submitPrepared(context.Get(),256,120,256*10000000ULL/120,false,[](ID3D11Texture2D*){throw std::runtime_error("Injected prepare failure");});}
+            catch(const std::runtime_error& error){prepareThrew=std::string(error.what())=="Injected prepare failure";}
+            if(!prepareThrew)throw std::runtime_error("FAIL: prepare error was swallowed");
+            warmup.submit(context.Get(),image.Get(),256,120);warmup.waitIdle();
+            if(received!=257)throw std::runtime_error("FAIL: slot leaked after prepare exception");
             warmup.finish();
         }
+        bool capsRejected=false;
+        try{Encoder oversized(device.Get(),5120,1440,60,(double)hz.QuadPart,{},true);}
+        catch(const std::runtime_error& error){capsRejected=std::string(error.what()).find("outside NVENC H.264 limits")!=std::string::npos;}
+        if(!capsRejected)throw std::runtime_error("FAIL: oversized H.264 resolution was not rejected by NVENC caps");
+        if(Encoder::computeMaxBitRate(1920,1080,60)!=40'000'000U)throw std::runtime_error("FAIL: unexpected 1080p60 maxBitRate");
+        const uint32_t qhd120=Encoder::computeMaxBitRate(2560,1440,120);
+        if(qhd120<80'000'000U||qhd120>120'000'000U)throw std::runtime_error("FAIL: unexpected 1440p120 maxBitRate");
+        if(Encoder::computeMaxBitRate(3840,2160,120)!=120'000'000U)throw std::runtime_error("FAIL: unexpected 4K120 maxBitRate");
         auto before=std::chrono::steady_clock::now();bool propagated=false;
         {
             Encoder encoder(device.Get(),256,256,120,(double)hz.QuadPart,

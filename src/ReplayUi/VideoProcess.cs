@@ -1,10 +1,11 @@
+using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
-using System.Collections.Concurrent;
 
 namespace Rewind.Preview;
 
@@ -13,12 +14,13 @@ public sealed record VideoPlaybackStatistics(int? DecodedFrames, int? DisplayedF
 internal sealed record VideoMessage(string Kind, long Time = 0, uint Vout = 0, string? Error = null, string? Details = null, VideoPlaybackStatistics? Statistics = null, long Id = 0, bool DamageConfirmed = false, VideoProbeProof? Validation = null);
 internal sealed class VideoTimeEventArgs(long time) : EventArgs { public long Time { get; } = time; }
 
-// Здесь нет ссылок на LibVLC: повреждение нативного декодера ограничено дочерним процессом.
+// Декодер изолирован в дочернем процессе; сбой нативного libmpv не обрушивает UI.
 internal sealed class VideoProcess
 {
     private sealed class Connection(Process process, NamedPipeServerStream pipe, string file, long time)
     {
         public Process Process { get; } = process;
+        public int ProcessId { get; } = process.Id;
         public string File { get; } = file;
         public long RequestedTime { get; } = time;
         public NamedPipeServerStream Pipe { get; } = pipe;
@@ -27,6 +29,7 @@ internal sealed class VideoProcess
         public TaskCompletionSource Opened { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public long LastMessage = Stopwatch.GetTimestamp();
+        public int Connected;
         public int Failed;
         public ConcurrentDictionary<long, TaskCompletionSource<long>> Pending { get; } = new();
     }
@@ -36,9 +39,9 @@ internal sealed class VideoProcess
     private uint _vout;
     private VideoPlaybackStatistics? _statistics;
     public VideoPlaybackStatistics? Statistics => Volatile.Read(ref _statistics);
-    public int? ProcessId => _connection?.Process.Id;
+    public int? ProcessId => _connection?.ProcessId;
     public long Time { get => Interlocked.Read(ref _time); set => Send(new("seek", Time: value)); }
-    public uint VoutCount => _vout;
+    public uint VoutCount => Volatile.Read(ref _vout);
     public event EventHandler<EventArgs>? Playing, EndReached, EncounteredError;
     public event EventHandler<VideoTimeEventArgs>? TimeChanged;
     public string? Error { get; private set; }
@@ -46,26 +49,42 @@ internal sealed class VideoProcess
     public string? OverlayCompatibility { get; private set; }
     public bool FailureMayIndicateDamage { get; private set; }
 
-    public async Task OpenAsync(string file, nint handle, long time, bool headless, CancellationToken cancellation, bool software = false, bool allowDamaged = false)
+    public async Task OpenAsync(string file, nint handle, long time, bool headless, CancellationToken cancellation, bool software = false, bool allowDamaged = false, string? cacheDirectory = null)
     {
+        if (_connection is not null) await StopAsync();
         string name = "rewind-video-" + Guid.NewGuid().ToString("N");
         var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
         var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         start.Environment["REWIND_UI_LANGUAGE"] = Localization.Language;
+        if (!string.IsNullOrWhiteSpace(cacheDirectory)) start.Environment["REWIND_VIDEO_CACHE"] = cacheDirectory;
         if (string.Equals(Path.GetFileNameWithoutExtension(Environment.ProcessPath), "dotnet", StringComparison.OrdinalIgnoreCase))
             start.ArgumentList.Add(typeof(VideoProcess).Assembly.Location);
         start.ArgumentList.Add("--video-worker"); start.ArgumentList.Add(name); start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        Process process;
-        try { process = Process.Start(start) ?? throw new InvalidOperationException(Localization.Text("Message.CouldNotStartTheVideoPlayer")); }
-        catch { pipe.Dispose(); throw; }
+        Process? process = null;
+        try
+        {
+            process = Process.Start(start) ?? throw new InvalidOperationException(Localization.Text("Message.CouldNotStartTheVideoPlayer"));
+            ProcessJobObject.Attach(process);
+        }
+        catch
+        {
+            if (process is not null)
+            {
+                TryKill(process);
+                process.Dispose();
+            }
+            pipe.Dispose();
+            throw;
+        }
         var connection = new Connection(process, pipe, file, time); _connection = connection;
-        Interlocked.Exchange(ref _time, time); _vout = 0; Volatile.Write(ref _statistics, null); Error = ErrorDetails = OverlayCompatibility = null; FailureMayIndicateDamage = false;
+        Interlocked.Exchange(ref _time, time); Volatile.Write(ref _vout, 0); Volatile.Write(ref _statistics, null); Error = ErrorDetails = OverlayCompatibility = null; FailureMayIndicateDamage = false;
         _ = DrainAsync(process.StandardOutput); _ = DrainAsync(process.StandardError);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(TimeSpan.FromSeconds(10));
         try
         {
             await pipe.WaitForConnectionAsync(deadline.Token);
+            Interlocked.Exchange(ref connection.Connected, 1);
             _ = ReadAsync(connection); _ = WriteAsync(connection); _ = WatchAsync(connection);
             connection.Commands.Writer.TryWrite(new("language", Language: Localization.Language));
             connection.Commands.Writer.TryWrite(new("open", file, handle.ToInt64(), time, headless, Software: software, AllowDamaged: allowDamaged, Validation: allowDamaged ? null : VideoProbeCache.Candidate(file, time / 1000d)));
@@ -107,10 +126,11 @@ internal sealed class VideoProcess
     private void Send(VideoCommand command) => _connection?.Commands.Writer.TryWrite(command);
     private async Task ReadAsync(Connection connection)
     {
+        CancellationToken token = connection.Cancellation.Token;
         try
         {
             using var reader = new StreamReader(connection.Pipe, leaveOpen: true);
-            while (await reader.ReadLineAsync(connection.Cancellation.Token) is string line)
+            while (await reader.ReadLineAsync(token) is string line)
             {
                 VideoMessage message = JsonSerializer.Deserialize<VideoMessage>(line) ?? throw new IOException(Localization.Text("Message.EmptyResponseFromTheVideoPlayer"));
                 Interlocked.Exchange(ref connection.LastMessage, Stopwatch.GetTimestamp());
@@ -118,9 +138,10 @@ internal sealed class VideoProcess
                 if (!ReferenceEquals(_connection, connection)) continue;
                 long previousTime = Interlocked.Read(ref _time);
                 if (message.Statistics is not null) Volatile.Write(ref _statistics, message.Statistics);
-                if (message.Kind is "state" or "playing") { Interlocked.Exchange(ref _time, message.Time); _vout = message.Vout; }
+                if (message.Kind is "state" or "playing") { Interlocked.Exchange(ref _time, message.Time); Volatile.Write(ref _vout, message.Vout); }
                 switch (message.Kind)
                 {
+                    case "opening": break;
                     case "overlay-compatibility": OverlayCompatibility = message.Details; break;
                     case "ready":
                         Interlocked.Exchange(ref _time, message.Time);
@@ -142,25 +163,31 @@ internal sealed class VideoProcess
     }
     private async Task WriteAsync(Connection connection)
     {
+        CancellationToken token = connection.Cancellation.Token;
         try
         {
             using var writer = new StreamWriter(connection.Pipe, leaveOpen: true) { AutoFlush = true };
-            await foreach (VideoCommand command in connection.Commands.Reader.ReadAllAsync(connection.Cancellation.Token))
-                await writer.WriteLineAsync(JsonSerializer.Serialize(command).AsMemory(), connection.Cancellation.Token);
+            await foreach (VideoCommand command in connection.Commands.Reader.ReadAllAsync(token))
+                await writer.WriteLineAsync(JsonSerializer.Serialize(command).AsMemory(), token);
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException)
         { Fail(connection, Localization.Text("Message.TheVideoPlayerIsNotRespondingYouCanOpenAnotherReplay")); }
     }
     private async Task WatchAsync(Connection connection)
     {
+        CancellationToken token = connection.Cancellation.Token;
         try
         {
-            while (!connection.Cancellation.IsCancellationRequested)
+            while (!token.IsCancellationRequested)
             {
-                await Task.Delay(250, connection.Cancellation.Token);
+                await Task.Delay(250, token);
                 if (!ReferenceEquals(_connection, connection)) return;
-                bool exited = connection.Process.HasExited;
-                if (exited || Stopwatch.GetElapsedTime(Interlocked.Read(ref connection.LastMessage)).TotalSeconds > 5)
+                bool exited;
+                try { exited = connection.Process.HasExited; }
+                catch (Exception error) when (error is InvalidOperationException or Win32Exception) { exited = true; }
+                // До получения "opened" время открытия ограничено 10-секундным дедлайном OpenAsync.
+                bool opened = connection.Opened.Task.IsCompleted;
+                if (exited || (opened && Stopwatch.GetElapsedTime(Interlocked.Read(ref connection.LastMessage)).TotalSeconds > 5))
                 { Fail(connection, Localization.Text("Message.TheVideoPlayerIsNotRespondingYouCanOpenAnotherReplay"), rememberPosition: exited); return; }
             }
         }
@@ -185,25 +212,39 @@ internal sealed class VideoProcess
         {
             string? folder = Environment.GetEnvironmentVariable("REWIND_VIDEO_TRACE_FOLDER");
             if (folder is null) return;
-            try { File.AppendAllText(Path.Combine(folder, $"video-close-{connection.Process.Id}.jsonl"), JsonSerializer.Serialize(new { stage, milliseconds = closeTimer.Elapsed.TotalMilliseconds }) + "\n"); }
+            try { File.AppendAllText(Path.Combine(folder, $"video-close-{connection.ProcessId}.jsonl"), JsonSerializer.Serialize(new { stage, milliseconds = closeTimer.Elapsed.TotalMilliseconds }) + "\n"); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         }
         Trace("start");
         try
         {
-            connection.Commands.Writer.TryWrite(new("close")); connection.Commands.Writer.TryComplete();
-            Trace("close-queued");
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            // Дочерний HWND связывает очереди ввода: зависший worker может задержать dispatcher.
-            // Watchdog должен завершать процесс независимо от доступности UI-потока.
-            try { await connection.Process.WaitForExitAsync(deadline.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException)
+            bool connected = Volatile.Read(ref connection.Connected) != 0 && connection.Pipe.IsConnected;
+            if (connected)
             {
+                connection.Commands.Writer.TryWrite(new("close")); connection.Commands.Writer.TryComplete();
+                Trace("close-queued");
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                // Дочерний HWND связывает очереди ввода: зависший worker может задержать dispatcher.
+                // Watchdog должен завершать процесс независимо от доступности UI-потока.
+                try { await connection.Process.WaitForExitAsync(deadline.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException)
+                {
+                    Trace("watchdog");
+                    TryKill(connection.Process);
+                    Trace("killed");
+                    await WaitAfterKillAsync(connection.Process).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
+            }
+            else
+            {
+                connection.Commands.Writer.TryComplete();
+                connection.Cancellation.Cancel();
+                connection.Pipe.Dispose();
                 Trace("watchdog");
-                try { if (!connection.Process.HasExited) connection.Process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) { }
+                TryKill(connection.Process);
                 Trace("killed");
-                await connection.Process.WaitForExitAsync().ConfigureAwait(false);
+                await WaitAfterKillAsync(connection.Process).ConfigureAwait(false);
             }
             Trace("exited");
         }
@@ -213,8 +254,19 @@ internal sealed class VideoProcess
             connection.Cancellation.Cancel(); Trace("cancelled");
             connection.Pipe.Dispose(); Trace("pipe-disposed");
             connection.Process.Dispose();
-            _vout = 0;
+            Volatile.Write(ref _vout, 0);
         }
+    }
+    private static void TryKill(Process process)
+    {
+        try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
+    }
+    private static async Task WaitAfterKillAsync(Process process)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try { await process.WaitForExitAsync(deadline.Token).ConfigureAwait(false); }
+        catch (Exception error) when (error is OperationCanceledException or InvalidOperationException or Win32Exception) { }
     }
     private static async Task DrainAsync(StreamReader reader)
     {

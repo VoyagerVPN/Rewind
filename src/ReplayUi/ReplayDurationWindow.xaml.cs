@@ -18,6 +18,7 @@ internal sealed partial class ReplayDurationWindow : Window
     public ReplayDurationWindow(ReplayDurationSelection selection)
     {
         _selection = selection;
+        RewindThemeHelper.EnsureLoaded(Application.Current);
         InitializeComponent();
         TimelineScroll.ScrollChanged += (_, args) =>
         {
@@ -27,8 +28,10 @@ internal sealed partial class ReplayDurationWindow : Window
         SourceInitialized += (_, _) =>
         {
             nint handle = new WindowInteropHelper(this).Handle;
+            if (handle == 0) return;
             long style = Native.GetWindowLongPtr(handle, -20).ToInt64();
             Native.SetWindowLongPtr(handle, -20, (nint)(style | 0x08000000 | 0x80 | 0x20));
+            Native.SetWindowPos(handle, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020);
         };
         UpdateSelection(animate: false);
     }
@@ -36,7 +39,11 @@ internal sealed partial class ReplayDurationWindow : Window
     public void ShowOnMonitor(nint monitor)
     {
         var info = new Native.MonitorInfo { Size = Marshal.SizeOf<Native.MonitorInfo>() };
-        if (!Native.GetMonitorInfo(monitor, ref info)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (monitor == 0 || !Native.GetMonitorInfo(monitor, ref info))
+        {
+            if (!Native.GetMonitorInfo(Native.PrimaryMonitor(), ref info))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
         nint handle = new WindowInteropHelper(this).EnsureHandle();
         Native.SetWindowPos(handle, -1, info.Work.Left, info.Work.Top, 0, 0, 0x11);
         double scale = Math.Max(96, Native.GetDpiForWindow(handle)) / 96d;
