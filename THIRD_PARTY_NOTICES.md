@@ -11,9 +11,16 @@
 | NSIS | [NSIS](https://nsis.sourceforge.io/Download) | Файл `COPYING` берётся из использованного комплекта компилятора. |
 | NVIDIA nvEncodeAPI | [nv-codec-headers n13.0.19.0](https://github.com/FFmpeg/nv-codec-headers/tree/n13.0.19.0) | MIT для заголовка. Сам кодировщик предоставляет драйвер NVIDIA. |
 
-## FFmpeg и FFprobe
+## FFmpeg (встроенные библиотеки LGPL-3.0)
 
-Rewind запускает [FFmpeg](https://ffmpeg.org/) и FFprobe версии 9.1 или новее как отдельные процессы. Пакет NSIS не содержит их бинарники. Если подходящей пары нет, окно установки загружает [Gyan.FFmpeg 9.1](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) (или актуальную версию >= 9.1) через WinGet. [Условия FFmpeg](https://www.ffmpeg.org/legal.html)
+Запись, муксинг fMP4, пакетный ремуксинг MP4, извлечение превью и декодирование звука в Rewind выполняются через встроенную нативную библиотеку `Rewind.MediaCore.dll`, слинкованную с динамическими библиотеками FFmpeg 9.1 под лицензией LGPL-3.0 (совместима с GPL-3.0-only). Полный текст лицензии находится рядом с DLL в `media/LICENSE.LGPL-3.0.txt`. Внешние `ffmpeg.exe` и `ffprobe.exe` через WinGet больше не требуются и не используются.
+
+- Релиз сборки: `autobuild-2026-12-24-14-01`
+- Архив: [`ffmpeg-n9.1-58-gdc3fa0e87b-win64-lgpl-shared-9.1.zip`](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-24-14-01/ffmpeg-n9.1-58-gdc3fa0e87b-win64-lgpl-shared-9.1.zip)
+- SHA‑256 архива: `ef7f4a6d1a268cdff484d0d92d44746401b04aa2bfa6d3da08fd56f84417b9e5`
+- Библиотеки в `media/`: `avutil-61.dll`, `swresample-7.dll`, `swscale-10.dll`, `avcodec-63.dll`, `avformat-63.dll`
+- Конфигурация: `--enable-version3 --disable-libfdk-aac --enable-shared` (без GPL-кодеков и без `libfdk_aac`)
+- [Условия FFmpeg](https://www.ffmpeg.org/legal.html)
 
 ## libmpv
 

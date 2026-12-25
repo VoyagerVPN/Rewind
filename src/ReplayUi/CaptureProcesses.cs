@@ -8,19 +8,6 @@ namespace Rewind.Preview;
 internal static class CaptureProcesses
 {
     private const int InputBufferSize = 256 * 1024;
-    private static readonly object ToolsLock = new();
-    private static FfmpegTools? _tools;
-    private static FfmpegTools Tools
-    {
-        get
-        {
-            lock (ToolsLock)
-                return _tools ??= FfmpegTools.Find(AppContext.BaseDirectory)
-                    ?? throw new InvalidOperationException(Localization.Format("Message.FfmpegVersionRequired", FfmpegTools.MinimumVersion));
-        }
-    }
-    public static string Ffmpeg => Tools.Ffmpeg;
-    public static string Ffprobe => Tools.Ffprobe;
 
     public static Process Start(string executable, IEnumerable<string> arguments)
     {
@@ -30,7 +17,7 @@ internal static class CaptureProcesses
             RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true
         };
         foreach (string argument in arguments) info.ArgumentList.Add(argument);
-        Process process = Process.Start(info) ?? throw new InvalidOperationException(Localization.Text("Message.CouldNotStartFfmpeg"));
+        Process process = Process.Start(info) ?? throw new InvalidOperationException($"Could not start {System.IO.Path.GetFileName(executable)}.");
         ProcessJobObject.Attach(process);
         return process;
     }

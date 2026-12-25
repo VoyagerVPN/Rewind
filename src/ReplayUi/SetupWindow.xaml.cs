@@ -5,7 +5,6 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -18,24 +17,16 @@ public partial class SetupWindow : Window
 {
     private const string UninstallRegistrySubKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Rewind";
     private const uint ProcessQueryLimitedInformation = 0x1000;
-    private const uint WmSettingChange = 0x001A;
-    private const uint SmtoAbortIfHung = 0x0002;
-    private static readonly Regex AnsiEscapeRegex = new(@"\x1B\[[0-9;?]*[A-Za-z]", RegexOptions.Compiled);
-    private static readonly Regex ProgressNoiseRegex = new(@"^[\s\-\\|/\u2580-\u259F.=_%0-9KMGkmgBb/]+$", RegexOptions.Compiled);
 
     private readonly string _installer;
     private readonly string _optionsFile;
     private readonly string? _existingInstallDirectory;
-    private CancellationTokenSource? _ffmpegCancellation;
     private bool _installing;
-    private bool _installingFfmpeg;
-    private bool _closeAfterCancel;
     private int _result = 1;
     private Func<string>? _statusText;
 
-    private sealed class SetupFailure(string key, bool showFfmpegPicker, params object?[] arguments) : InvalidOperationException
+    private sealed class SetupFailure(string key, params object?[] arguments) : InvalidOperationException
     {
-        public bool ShowFfmpegPicker { get; } = showFfmpegPicker;
         public override string Message => Localization.Format(key, arguments);
         public Func<string> CreateLocalizedText() => () => Localization.Format(key, arguments);
     }
@@ -53,8 +44,9 @@ public partial class SetupWindow : Window
         SetupVersion.Text = typeof(AppVersion).Assembly.GetName().Version?.ToString(3);
         SetupVersion.ToolTip = AppVersion.InformationalVersion;
 
-        string fallbackInstall = Path.Combine(FfmpegTools.LocalAppData, "Programs", "Rewind");
-        string fallbackData = Path.Combine(FfmpegTools.LocalAppData, "Rewind", "Data");
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string fallbackInstall = Path.Combine(localAppData, "Programs", "Rewind");
+        string fallbackData = Path.Combine(localAppData, "Rewind", "Data");
         string videosFolder = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
         if (string.IsNullOrWhiteSpace(videosFolder))
             videosFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Videos");
@@ -206,8 +198,6 @@ public partial class SetupWindow : Window
             }
 
             _installing = true;
-            _closeAfterCancel = false;
-            ChooseFfmpegButton.Visibility = Visibility.Collapsed;
             Options.IsEnabled = InstallButton.IsEnabled = false;
             CancelButton.IsEnabled = false;
             Progress.IsIndeterminate = true;
@@ -225,32 +215,6 @@ public partial class SetupWindow : Window
                 }
 
                 SetStatus(isUpgrade ? "Setup.Updating" : "Setup.Installing");
-                if (await Task.Run(() => FfmpegTools.Find(folders[0])) is null)
-                {
-                    using var ffmpegCts = new CancellationTokenSource();
-                    _ffmpegCancellation = ffmpegCts;
-                    _installingFfmpeg = true;
-                    CancelButton.IsEnabled = true;
-                    try
-                    {
-                        await InstallFfmpegAsync(folders[0], ffmpegCts.Token);
-                    }
-                    finally
-                    {
-                        _installingFfmpeg = false;
-                        _ffmpegCancellation = null;
-                        CancelButton.IsEnabled = false;
-                    }
-
-                    if (await Task.Run(() => FfmpegTools.Find(folders[0])) is null)
-                    {
-                        ChooseFfmpegButton.Visibility = Visibility.Visible;
-                        SetStatus(() => Localization.Format("Setup.MissingFfmpeg", FfmpegTools.MinimumVersion));
-                        return;
-                    }
-                }
-
-                SetStatus(isUpgrade ? "Setup.Updating" : "Setup.Installing");
                 string setupLanguage = (string)((ComboBoxItem)LanguagePicker.SelectedItem).Tag;
                 await File.WriteAllLinesAsync(_optionsFile, [..folders, AutoStart.IsChecked == true ? "1" : "0", setupLanguage], Encoding.Unicode);
                 // GetOptions ожидает кавычки вокруг значения, если в пути есть пробелы.
@@ -260,7 +224,7 @@ public partial class SetupWindow : Window
                     UseShellExecute = false,
                     CreateNoWindow = true,
                 };
-                using Process process = Process.Start(start) ?? throw new SetupFailure("Setup.NsisFailed", showFfmpegPicker: false);
+                using Process process = Process.Start(start) ?? throw new SetupFailure("Setup.NsisFailed");
                 await process.WaitForExitAsync();
                 string? status = process.ExitCode switch
                 {
@@ -284,19 +248,13 @@ public partial class SetupWindow : Window
                     }
                     InstalledLocation.Text = folders[0];
                     CompleteHeadingText.SetResourceReference(TextBlock.TextProperty, isUpgrade ? "Setup.Updated" : "Setup.Installed");
-                    Options.Visibility = CancelButton.Visibility = ChooseFfmpegButton.Visibility = Visibility.Collapsed;
+                    Options.Visibility = CancelButton.Visibility = Visibility.Collapsed;
                     Complete.Visibility = Visibility.Visible;
                     InstallButton.SetResourceReference(ContentControl.ContentProperty, "Setup.Done");
                 }
             }
-            catch (OperationCanceledException)
-            {
-                ChooseFfmpegButton.Visibility = Visibility.Visible;
-                SetStatus("Setup.FfmpegCancelled");
-            }
             catch (SetupFailure failure)
             {
-                if (failure.ShowFfmpegPicker) ChooseFfmpegButton.Visibility = Visibility.Visible;
                 SetStatus(failure.CreateLocalizedText());
             }
             catch (Exception error)
@@ -305,194 +263,16 @@ public partial class SetupWindow : Window
             }
             finally
             {
-                bool shouldClose = _closeAfterCancel;
-                _closeAfterCancel = false;
                 _installing = false;
-                _installingFfmpeg = false;
-                _ffmpegCancellation = null;
                 Progress.Visibility = Visibility.Collapsed;
                 Progress.IsIndeterminate = false;
                 Options.IsEnabled = InstallButton.IsEnabled = CancelButton.IsEnabled = true;
-                if (shouldClose) Close();
             }
         }
         catch (Exception error)
         {
             SetStatus(() => Localization.Format("Setup.StartFailed", error.Message));
         }
-    }
-
-    private async void OnChooseFfmpegFolder(object sender, RoutedEventArgs e)
-    {
-        if (_installing) return;
-        var dialog = new OpenFolderDialog { Title = UiLanguage.Text("Setup.ChooseFfmpegFolderTitle") };
-        if (dialog.ShowDialog(this) != true) return;
-
-        string chosen = dialog.FolderName;
-        Options.IsEnabled = InstallButton.IsEnabled = ChooseFfmpegButton.IsEnabled = false;
-        try
-        {
-            string searchPath = chosen + Path.PathSeparator + Path.Combine(chosen, "bin");
-            string dummy = Path.Combine(Path.GetTempPath(), "rewind-ffmpeg-probe-" + Guid.NewGuid().ToString("N"));
-            FfmpegTools? found = await Task.Run(() => FfmpegTools.Find(dummy, dummy, searchPath));
-            if (found is null)
-            {
-                SetStatus(() => Localization.Format("Setup.FfmpegFolderInvalid", FfmpegTools.MinimumVersion));
-                return;
-            }
-
-            string folder = Path.GetDirectoryName(found.Ffmpeg)!;
-            try
-            {
-                AddDirectoryToUserPath(folder);
-            }
-            catch (Exception error) when (error is SecurityException or UnauthorizedAccessException or IOException)
-            {
-                SetStatus(() => Localization.Format("Setup.FfmpegPathSaveFailed", error.Message));
-                return;
-            }
-
-            ChooseFfmpegButton.Visibility = Visibility.Collapsed;
-            SetStatus(IsUpgradeTarget(InstallDirectory.Text) ? "Setup.FfmpegReadyUpdate" : "Setup.FfmpegReady");
-        }
-        catch (Exception error)
-        {
-            SetStatus(() => Localization.Format("Setup.StartFailed", error.Message));
-        }
-        finally
-        {
-            Options.IsEnabled = InstallButton.IsEnabled = ChooseFfmpegButton.IsEnabled = true;
-        }
-    }
-
-    private async Task InstallFfmpegAsync(string applicationDirectory, CancellationToken cancellation)
-    {
-        string winget = Path.Combine(FfmpegTools.LocalAppData, "Microsoft", "WindowsApps", "winget.exe");
-        if (!File.Exists(winget))
-            throw new SetupFailure("Setup.NoWinget", showFfmpegPicker: true);
-
-        SetStatus("Setup.InstallingFfmpeg");
-        string[] pinnedArguments =
-        [
-            "install", "--id", "Gyan.FFmpeg", "--exact", "--source", "winget",
-            "--version", FfmpegTools.MinimumVersion.ToString(),
-            "--scope", "user", "--silent", "--disable-interactivity",
-            "--accept-source-agreements", "--accept-package-agreements",
-        ];
-
-        WingetResult result = await RunWingetAsync(winget, pinnedArguments, cancellation);
-        if (result.ExitCode == 0 || await Task.Run(() => FfmpegTools.Find(applicationDirectory), cancellation) is not null)
-            return;
-
-        if (!IsNetworkError(result))
-        {
-            string[] latestArguments =
-            [
-                "install", "--id", "Gyan.FFmpeg", "--exact", "--source", "winget",
-                "--scope", "user", "--silent", "--disable-interactivity",
-                "--accept-source-agreements", "--accept-package-agreements",
-            ];
-            result = await RunWingetAsync(winget, latestArguments, cancellation);
-            if (result.ExitCode == 0 || await Task.Run(() => FfmpegTools.Find(applicationDirectory), cancellation) is not null)
-                return;
-        }
-
-        ThrowWingetFailure(result);
-    }
-
-    private static async Task<WingetResult> RunWingetAsync(string winget, string[] arguments, CancellationToken cancellation)
-    {
-        var start = new ProcessStartInfo(winget)
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8,
-        };
-        foreach (string argument in arguments) start.ArgumentList.Add(argument);
-
-        using Process process = Process.Start(start) ?? throw new SetupFailure("Setup.WingetFailed", showFfmpegPicker: true);
-        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellation, deadline.Token);
-
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(linked.Token);
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync(linked.Token);
-        try
-        {
-            await process.WaitForExitAsync(linked.Token);
-            string stdout = await stdoutTask;
-            string stderr = await stderrTask;
-            return new WingetResult(process.ExitCode, stdout, stderr);
-        }
-        catch (OperationCanceledException)
-        {
-            TryKillProcessTree(process);
-            try { await process.WaitForExitAsync(CancellationToken.None); }
-            catch (Exception error) when (error is InvalidOperationException or Win32Exception) { }
-            if (cancellation.IsCancellationRequested) throw;
-            throw new SetupFailure("Setup.FfmpegTimeout", showFfmpegPicker: true);
-        }
-    }
-
-    private static void ThrowWingetFailure(WingetResult result)
-    {
-        if (IsNetworkError(result))
-            throw new SetupFailure("Setup.FfmpegNetworkFailed", showFfmpegPicker: true);
-
-        string? detail = ExtractLastMeaningfulLine(result.StdErr) ?? ExtractLastMeaningfulLine(result.StdOut);
-        if (IsSourceUnavailableError(result.ExitCode))
-        {
-            if (detail is not null)
-                throw new SetupFailure("Setup.FfmpegSourceFailed", showFfmpegPicker: true, detail);
-            throw new SetupFailure("Setup.FfmpegFailed", showFfmpegPicker: true, result.ExitCode);
-        }
-
-        if (detail is not null)
-            throw new SetupFailure("Setup.FfmpegFailedDetail", showFfmpegPicker: true, result.ExitCode, detail);
-
-        throw new SetupFailure("Setup.FfmpegFailed", showFfmpegPicker: true, result.ExitCode);
-    }
-
-    private static bool IsNetworkError(WingetResult result)
-    {
-        int code = result.ExitCode;
-        if (code is unchecked((int)0x8A150006)
-            or unchecked((int)0x80072EE7)
-            or unchecked((int)0x80072EFD)
-            or unchecked((int)0x80072EFE)
-            or unchecked((int)0x80072F78)
-            or unchecked((int)0x80072F8F))
-        {
-            return true;
-        }
-
-        string combined = (result.StdErr + "\n" + result.StdOut).ToLowerInvariant();
-        return combined.Contains("no internet", StringComparison.Ordinal) ||
-               combined.Contains("internet connection", StringComparison.Ordinal) ||
-               combined.Contains("failed to connect", StringComparison.Ordinal) ||
-               combined.Contains("unable to resolve", StringComparison.Ordinal) ||
-               combined.Contains("network error", StringComparison.Ordinal);
-    }
-
-    private static bool IsSourceUnavailableError(int code) =>
-        code is unchecked((int)0x8A15000F)
-            or unchecked((int)0x8A15002B)
-            or unchecked((int)0x8A150044);
-
-    private static string? ExtractLastMeaningfulLine(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return null;
-        string cleaned = AnsiEscapeRegex.Replace(text.Replace('\r', '\n'), "");
-        string[] lines = cleaned.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        for (int i = lines.Length - 1; i >= 0; i--)
-        {
-            string candidate = lines[i].Trim();
-            if (candidate.Length < 4 || ProgressNoiseRegex.IsMatch(candidate)) continue;
-            return candidate.Length > 180 ? candidate[..177] + "..." : candidate;
-        }
-        return null;
     }
 
     private static void TryKillProcessTree(Process process)
@@ -764,62 +544,16 @@ public partial class SetupWindow : Window
             : null;
     }
 
-    private static void AddDirectoryToUserPath(string directory)
-    {
-        string normalized = directory.TrimEnd('\\');
-        string existingUserPath = Environment.GetEnvironmentVariable("PATH", EnvironmentVariableTarget.User) ?? "";
-        string[] userEntries = existingUserPath.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (!userEntries.Any(entry => string.Equals(entry.Trim('"').TrimEnd('\\'), normalized, StringComparison.OrdinalIgnoreCase)))
-        {
-            string updated = string.IsNullOrEmpty(existingUserPath)
-                ? normalized
-                : existingUserPath.TrimEnd(Path.PathSeparator) + Path.PathSeparator + normalized;
-            Environment.SetEnvironmentVariable("PATH", updated, EnvironmentVariableTarget.User);
-            _ = SendMessageTimeoutW(new nint(0xffff), WmSettingChange, 0, "Environment", SmtoAbortIfHung, 500, out _);
-        }
-
-        string processPath = Environment.GetEnvironmentVariable("PATH") ?? "";
-        string[] processEntries = processPath.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (!processEntries.Any(entry => string.Equals(entry.Trim('"').TrimEnd('\\'), normalized, StringComparison.OrdinalIgnoreCase)))
-        {
-            string updatedProcess = string.IsNullOrEmpty(processPath)
-                ? normalized
-                : processPath.TrimEnd(Path.PathSeparator) + Path.PathSeparator + normalized;
-            Environment.SetEnvironmentVariable("PATH", updatedProcess);
-        }
-    }
-
     private void OnClose(object sender, RoutedEventArgs e)
     {
-        if (_installingFfmpeg && _ffmpegCancellation is { IsCancellationRequested: false } cts)
-        {
-            CancelButton.IsEnabled = false;
-            SetStatus("Setup.CancellingFfmpeg");
-            cts.Cancel();
-            return;
-        }
         if (_installing) return;
         Close();
     }
 
     private void OnClosing(object? sender, CancelEventArgs e)
     {
-        if (_installingFfmpeg && _ffmpegCancellation is not null)
-        {
-            _closeAfterCancel = true;
-            if (!_ffmpegCancellation.IsCancellationRequested)
-            {
-                CancelButton.IsEnabled = false;
-                SetStatus("Setup.CancellingFfmpeg");
-                _ffmpegCancellation.Cancel();
-            }
-            e.Cancel = true;
-            return;
-        }
         e.Cancel = _installing;
     }
-
-    private sealed record WingetResult(int ExitCode, string StdOut, string StdErr);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     private static partial SafeProcessHandle OpenProcess(uint desiredAccess, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, int processId);
@@ -827,7 +561,4 @@ public partial class SetupWindow : Window
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, [Out] char[] exeName, ref uint size);
-
-    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
-    private static partial nint SendMessageTimeoutW(nint hWnd, uint msg, nuint wParam, string lParam, uint flags, uint timeout, out nuint result);
 }

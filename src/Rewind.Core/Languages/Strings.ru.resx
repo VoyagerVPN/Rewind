@@ -75,9 +75,6 @@
   <data name="Setup.Installing" xml:space="preserve">
     <value>Устанавливаем Rewind…</value>
   </data>
-  <data name="Setup.MissingFfmpeg" xml:space="preserve">
-    <value>Установите FFmpeg и FFprobe версии {0} или новее в одну папку и повторите попытку.</value>
-  </data>
   <data name="Setup.Occupied" xml:space="preserve">
     <value>Rewind уже установлен, папка занята или запущена другая установка.</value>
   </data>
@@ -89,21 +86,6 @@
   </data>
   <data name="Setup.NsisFailed" xml:space="preserve">
     <value>Не удалось запустить NSIS.</value>
-  </data>
-  <data name="Setup.NoWinget" xml:space="preserve">
-    <value>WinGet недоступен. Установите «Установщик приложений» и повторите.</value>
-  </data>
-  <data name="Setup.InstallingFfmpeg" xml:space="preserve">
-    <value>Устанавливаем FFmpeg…</value>
-  </data>
-  <data name="Setup.WingetFailed" xml:space="preserve">
-    <value>Не удалось запустить WinGet.</value>
-  </data>
-  <data name="Setup.FfmpegTimeout" xml:space="preserve">
-    <value>Установка FFmpeg заняла слишком много времени. Повторите попытку.</value>
-  </data>
-  <data name="Setup.FfmpegFailed" xml:space="preserve">
-    <value>WinGet не смог установить FFmpeg (0x{0:X8}).</value>
   </data>
   <data name="Setup.LanguageSaveFailed" xml:space="preserve">
     <value>Rewind установлен, но не удалось сохранить язык: {0}</value>
@@ -1125,12 +1107,6 @@
   <data name="Message.TheOutputMustReadConsecutiveCompletePcmFrames" xml:space="preserve">
     <value>Выход должен читать последовательные полные PCM-кадры.</value>
   </data>
-  <data name="Message.CouldNotStartFfmpeg" xml:space="preserve">
-    <value>Не удалось запустить FFmpeg.</value>
-  </data>
-  <data name="Message.FfmpegVersionRequired" xml:space="preserve">
-    <value>Для Rewind нужны FFmpeg и FFprobe версии {0} или новее в одной папке. Установите или обновите пакет Gyan.FFmpeg.</value>
-  </data>
   <data name="Message.InvalidMonitorProfile" xml:space="preserve">
     <value>Недопустимый профиль монитора.</value>
   </data>
@@ -1473,7 +1449,6 @@
   <data name="Format.VideoCodecUnavailable" xml:space="preserve"><value>{0} (недоступен)</value></data>
   <data name="Format.VideoCodecUnsupported" xml:space="preserve"><value>{0} не поддерживается этой видеокартой.</value></data>
   <data name="Message.InvalidVideoCodec" xml:space="preserve"><value>Видеокодек должен быть Авто, H.264, HEVC или AV1.</value></data>
-  <data name="Message.VideoCodecAv1LegacyTransport" xml:space="preserve"><value>Запись в AV1 требует контейнер fMP4 и пока недоступна.</value></data>
   <data name="Ui.VideoCodec" xml:space="preserve"><value>Видеокодек</value></data>
   <data name="Ui.VideoCodecAuto" xml:space="preserve"><value>Авто</value></data>
   <data name="Message.AudioDiagnosticsQueueNote" xml:space="preserve"><value>Очередь — накопленный звук. Пропуски сохраняют место на временной шкале; следующие пакеты не сдвигаются.</value></data>
@@ -1486,20 +1461,9 @@
   <data name="Message.StartupFolderUnavailable" xml:space="preserve"><value>Папка автозагрузки Windows недоступна.</value></data>
   <data name="Message.TheShadowplayFolderPathIsInvalid" xml:space="preserve"><value>Путь к папке архива ShadowPlay указан не полностью или содержит недопустимые символы.</value></data>
   <data name="Setup.CancelledRunning" xml:space="preserve"><value>Обновление отменено. Закройте Rewind и повторите попытку.</value></data>
-  <data name="Setup.CancellingFfmpeg" xml:space="preserve"><value>Отменяем установку FFmpeg…</value></data>
-  <data name="Setup.ChooseFfmpegFolder" xml:space="preserve"><value>Указать папку FFmpeg…</value></data>
-  <data name="Setup.ChooseFfmpegFolderTitle" xml:space="preserve"><value>Выберите папку с ffmpeg.exe и ffprobe.exe</value></data>
   <data name="Setup.CloseRunningFailed" xml:space="preserve"><value>Не удалось автоматически закрыть Rewind. Закройте Rewind вручную и повторите попытку.</value></data>
   <data name="Setup.CloseRunningPrompt" xml:space="preserve"><value>Rewind сейчас запущен. Закрыть Rewind автоматически и продолжить?</value></data>
   <data name="Setup.ClosingRunning" xml:space="preserve"><value>Закрываем Rewind…</value></data>
-  <data name="Setup.FfmpegCancelled" xml:space="preserve"><value>Установка FFmpeg отменена. Повторите попытку или укажите папку с установленным FFmpeg.</value></data>
-  <data name="Setup.FfmpegFailedDetail" xml:space="preserve"><value>WinGet не смог установить FFmpeg (0x{0:X8}): {1}</value></data>
-  <data name="Setup.FfmpegFolderInvalid" xml:space="preserve"><value>В выбранной папке нет FFmpeg и FFprobe версии {0} или новее.</value></data>
-  <data name="Setup.FfmpegNetworkFailed" xml:space="preserve"><value>Не удалось загрузить FFmpeg. Проверьте подключение к интернету и повторите попытку или укажите папку с FFmpeg.</value></data>
-  <data name="Setup.FfmpegPathSaveFailed" xml:space="preserve"><value>FFmpeg найден, но не удалось добавить папку в PATH: {0}</value></data>
-  <data name="Setup.FfmpegReady" xml:space="preserve"><value>FFmpeg найден. Нажмите «Установить», чтобы продолжить.</value></data>
-  <data name="Setup.FfmpegReadyUpdate" xml:space="preserve"><value>FFmpeg найден. Нажмите «Обновить», чтобы продолжить.</value></data>
-  <data name="Setup.FfmpegSourceFailed" xml:space="preserve"><value>WinGet не смог получить пакет FFmpeg ({0}). Повторите попытку или укажите папку с FFmpeg.</value></data>
   <data name="Setup.Update" xml:space="preserve"><value>Обновить</value></data>
   <data name="Setup.UpdateHeading" xml:space="preserve"><value>Обновление Rewind</value></data>
   <data name="Setup.UpdateHint" xml:space="preserve"><value>Существующие настройки и сохранённые повторы сохранятся.</value></data>

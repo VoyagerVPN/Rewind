@@ -209,6 +209,9 @@ function main(compiler) {
   run(process.execPath, [path.join(__dirname, 'build-native-capture.cjs')], env);
   const workerPath = path.join(cache, 'capture-worker', 'Rewind.CaptureWorker.exe');
   if (!fs.existsSync(workerPath)) throw new Error('Отсутствует собранный Rewind.CaptureWorker.exe: ' + workerPath);
+  run(process.execPath, [path.join(__dirname, 'build-media-core.cjs')], env);
+  const mediaCoreDll = path.join(cache, 'media-core', 'Rewind.MediaCore.dll');
+  if (!fs.existsSync(mediaCoreDll)) throw new Error('Отсутствует собранный Rewind.MediaCore.dll: ' + mediaCoreDll);
 
   const payload = path.join(output, 'payload');
   const symbols = path.join(output, 'symbols');
@@ -226,8 +229,25 @@ function main(compiler) {
     fs.mkdirSync(workerSymbolsDir, { recursive: true });
     fs.copyFileSync(workerPdb, path.join(workerSymbolsDir, 'Rewind.CaptureWorker.pdb'));
   }
+  const mediaCorePdb = path.join(cache, 'media-core', 'Rewind.MediaCore.pdb');
+  if (fs.existsSync(mediaCorePdb)) {
+    const mediaSymbolsDir = path.join(symbols, 'media');
+    fs.mkdirSync(mediaSymbolsDir, { recursive: true });
+    fs.copyFileSync(mediaCorePdb, path.join(mediaSymbolsDir, 'Rewind.MediaCore.pdb'));
+  }
   verifySelfContained(payload);
-  for (const required of ['capture/Rewind.CaptureWorker.exe', 'mpv/libmpv-2.dll', 'mpv/LICENSE.LGPL']) {
+  for (const required of [
+    'capture/Rewind.CaptureWorker.exe',
+    'media/Rewind.MediaCore.dll',
+    'media/avutil-61.dll',
+    'media/swresample-7.dll',
+    'media/swscale-10.dll',
+    'media/avcodec-63.dll',
+    'media/avformat-63.dll',
+    'media/LICENSE.LGPL-3.0.txt',
+    'mpv/libmpv-2.dll',
+    'mpv/LICENSE.LGPL',
+  ]) {
     if (!fs.existsSync(path.join(payload, required)))
       throw new Error('В опубликованном пакете отсутствует обязательный файл: ' + required);
   }

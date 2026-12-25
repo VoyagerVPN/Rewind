@@ -16,12 +16,6 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        if (args is ["--resolve-install-ffmpeg", string installationDirectory, string resultFile])
-        {
-            var pair = FfmpegTools.FindForInstallation(installationDirectory, FfmpegTools.LocalAppData, Environment.GetEnvironmentVariable("PATH"));
-            File.WriteAllText(resultFile, JsonSerializer.Serialize(pair));
-            return;
-        }
         if (args is ["--setup", string installer, string defaultsFile])
         {
             Environment.ExitCode = SetupWindow.Run(installer, defaultsFile);

@@ -75,9 +75,6 @@
   <data name="Setup.Installing" xml:space="preserve">
     <value>Installing Rewind…</value>
   </data>
-  <data name="Setup.MissingFfmpeg" xml:space="preserve">
-    <value>Install FFmpeg and FFprobe {0} or later in the same folder, then try again.</value>
-  </data>
   <data name="Setup.Occupied" xml:space="preserve">
     <value>Rewind is already installed, the folder is in use, or another setup is running.</value>
   </data>
@@ -89,21 +86,6 @@
   </data>
   <data name="Setup.NsisFailed" xml:space="preserve">
     <value>Could not start NSIS.</value>
-  </data>
-  <data name="Setup.NoWinget" xml:space="preserve">
-    <value>WinGet is unavailable. Install App Installer and try again.</value>
-  </data>
-  <data name="Setup.InstallingFfmpeg" xml:space="preserve">
-    <value>Installing FFmpeg…</value>
-  </data>
-  <data name="Setup.WingetFailed" xml:space="preserve">
-    <value>Could not start WinGet.</value>
-  </data>
-  <data name="Setup.FfmpegTimeout" xml:space="preserve">
-    <value>Installing FFmpeg took too long. Try again.</value>
-  </data>
-  <data name="Setup.FfmpegFailed" xml:space="preserve">
-    <value>WinGet could not install FFmpeg (0x{0:X8}).</value>
   </data>
   <data name="Setup.LanguageSaveFailed" xml:space="preserve">
     <value>Rewind was installed, but the language could not be saved: {0}</value>
@@ -1125,12 +1107,6 @@
   <data name="Message.TheOutputMustReadConsecutiveCompletePcmFrames" xml:space="preserve">
     <value>The output must read consecutive complete PCM frames.</value>
   </data>
-  <data name="Message.CouldNotStartFfmpeg" xml:space="preserve">
-    <value>Could not start FFmpeg.</value>
-  </data>
-  <data name="Message.FfmpegVersionRequired" xml:space="preserve">
-    <value>Rewind requires FFmpeg and FFprobe {0} or later in the same folder. Install or update the Gyan.FFmpeg package.</value>
-  </data>
   <data name="Message.InvalidMonitorProfile" xml:space="preserve">
     <value>Invalid monitor profile.</value>
   </data>
@@ -1473,7 +1449,6 @@
   <data name="Format.VideoCodecUnavailable" xml:space="preserve"><value>{0} (unavailable)</value></data>
   <data name="Format.VideoCodecUnsupported" xml:space="preserve"><value>{0} is not supported by this GPU.</value></data>
   <data name="Message.InvalidVideoCodec" xml:space="preserve"><value>Video codec must be Auto, H.264, HEVC or AV1.</value></data>
-  <data name="Message.VideoCodecAv1LegacyTransport" xml:space="preserve"><value>AV1 recording requires fMP4 transport and is not available yet.</value></data>
   <data name="Ui.VideoCodec" xml:space="preserve"><value>Video codec</value></data>
   <data name="Ui.VideoCodecAuto" xml:space="preserve"><value>Auto</value></data>
   <data name="Message.AudioDiagnosticsQueueNote" xml:space="preserve"><value>Queue is buffered audio. Gaps keep their timeline position; later packets do not shift.</value></data>
@@ -1486,20 +1461,9 @@
   <data name="Message.StartupFolderUnavailable" xml:space="preserve"><value>Windows Startup folder is unavailable.</value></data>
   <data name="Message.TheShadowplayFolderPathIsInvalid" xml:space="preserve"><value>The ShadowPlay archive folder path is incomplete or invalid.</value></data>
   <data name="Setup.CancelledRunning" xml:space="preserve"><value>Update cancelled. Close Rewind and try again.</value></data>
-  <data name="Setup.CancellingFfmpeg" xml:space="preserve"><value>Cancelling FFmpeg installation…</value></data>
-  <data name="Setup.ChooseFfmpegFolder" xml:space="preserve"><value>Choose FFmpeg folder…</value></data>
-  <data name="Setup.ChooseFfmpegFolderTitle" xml:space="preserve"><value>Choose a folder containing ffmpeg.exe and ffprobe.exe</value></data>
   <data name="Setup.CloseRunningFailed" xml:space="preserve"><value>Could not close Rewind automatically. Close Rewind manually and try again.</value></data>
   <data name="Setup.CloseRunningPrompt" xml:space="preserve"><value>Rewind is currently running. Close Rewind automatically and continue?</value></data>
   <data name="Setup.ClosingRunning" xml:space="preserve"><value>Closing Rewind…</value></data>
-  <data name="Setup.FfmpegCancelled" xml:space="preserve"><value>FFmpeg installation was cancelled. Try again or choose an existing FFmpeg folder.</value></data>
-  <data name="Setup.FfmpegFailedDetail" xml:space="preserve"><value>WinGet could not install FFmpeg (0x{0:X8}): {1}</value></data>
-  <data name="Setup.FfmpegFolderInvalid" xml:space="preserve"><value>That folder does not contain FFmpeg and FFprobe {0} or later.</value></data>
-  <data name="Setup.FfmpegNetworkFailed" xml:space="preserve"><value>Could not download FFmpeg. Check your internet connection and try again, or choose an existing FFmpeg folder.</value></data>
-  <data name="Setup.FfmpegPathSaveFailed" xml:space="preserve"><value>FFmpeg was found, but the folder could not be added to PATH: {0}</value></data>
-  <data name="Setup.FfmpegReady" xml:space="preserve"><value>FFmpeg found. Click Install to continue.</value></data>
-  <data name="Setup.FfmpegReadyUpdate" xml:space="preserve"><value>FFmpeg found. Click Update to continue.</value></data>
-  <data name="Setup.FfmpegSourceFailed" xml:space="preserve"><value>WinGet could not access the FFmpeg package ({0}). Try again or choose an existing FFmpeg folder.</value></data>
   <data name="Setup.Update" xml:space="preserve"><value>Update</value></data>
   <data name="Setup.UpdateHeading" xml:space="preserve"><value>Update Rewind</value></data>
   <data name="Setup.UpdateHint" xml:space="preserve"><value>Existing settings and saved replays will be kept.</value></data>
