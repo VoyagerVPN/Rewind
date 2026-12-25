@@ -164,58 +164,67 @@ internal sealed partial class ReplayLibraryIndex(string cache, UiTelemetry telem
                 }
             }
 
+            bool needThumbnail = preview && !HasThumbnail(thumbnail);
+            string? tempThumbnail = needThumbnail ? Path.Combine(cache, $"{key}.{Guid.NewGuid():N}.tmp.jpg") : null;
             double fps, duration;
             int audioCount;
+            bool thumbnailWritten = false;
             try
             {
-                string output = await CaptureProcesses.RunAsync(CaptureProcesses.Ffprobe,
-                    ["-v", "error", "-show_streams", "-show_format", "-of", "json", clip.Video], TimeSpan.FromSeconds(15),
-                    warning => telemetry.Event("library-source-diagnostics", new { clip.Video, warning }),
-                    cancellation: CancellationToken.None).ConfigureAwait(false);
-                using JsonDocument document = JsonDocument.Parse(output);
-                if (!document.RootElement.TryGetProperty("streams", out JsonElement streamsElement) || streamsElement.ValueKind != JsonValueKind.Array)
-                    throw new InvalidDataException("Media file has no streams.");
-                JsonElement[] streams = streamsElement.EnumerateArray().ToArray();
-                JsonElement video = streams.FirstOrDefault(stream =>
-                    stream.TryGetProperty("codec_type", out JsonElement codecType) && codecType.GetString() == "video");
-                if (video.ValueKind == JsonValueKind.Undefined)
-                    throw new InvalidDataException("Media file has no video stream.");
+                MediaWorkerResponse response = await MediaWorkerProcess.Shared.ExecuteAsync(
+                    id => new MediaWorkerCommand(
+                        id,
+                        "inspect",
+                        File: clip.Video,
+                        ThumbnailPath: tempThumbnail,
+                        MaxThumbnailWidth: needThumbnail ? 480 : null),
+                    TimeSpan.FromSeconds(20),
+                    CancellationToken.None).ConfigureAwait(false);
+                if (!response.Ok)
+                    throw MediaWorkerProcess.ToException(response);
+                if (response.DurationSeconds is not double rawDuration || !double.IsFinite(rawDuration) || rawDuration <= 0)
+                    throw new InvalidDataException("Media file duration is unavailable.");
                 if (clip.EventId is not null && double.IsFinite(clip.Fps) && clip.Fps > 0)
                     fps = clip.Fps;
-                else if (!TryParseFrameRate(video, "avg_frame_rate", out fps) && !TryParseFrameRate(video, "r_frame_rate", out fps))
+                else if (response.Fps is double rawFps && double.IsFinite(rawFps) && rawFps > 0 && rawFps <= 1000)
+                    fps = rawFps;
+                else
                     fps = 30.0;
-                if (!TryParseDuration(document.RootElement, video, out duration))
-                    throw new InvalidDataException("Media file duration is unavailable.");
-                audioCount = streams.Count(stream =>
-                    stream.TryGetProperty("codec_type", out JsonElement codecType) && codecType.GetString() == "audio");
+                duration = rawDuration;
+                audioCount = Math.Max(0, response.AudioStreamCount ?? 0);
+                thumbnailWritten = response.ThumbnailWritten == true;
             }
             catch (Exception error) when (error is InvalidOperationException or InvalidDataException or JsonException or FormatException)
             {
+                if (tempThumbnail is not null) TryDeleteFile(tempThumbnail);
                 if (_failedProbes.Count >= 512) _failedProbes.Clear();
                 _failedProbes[info.FullName] = (info.Length, info.LastWriteTimeUtc, DateTime.UtcNow);
+                throw;
+            }
+            catch
+            {
+                if (tempThumbnail is not null) TryDeleteFile(tempThumbnail);
                 throw;
             }
             _failedProbes.TryRemove(info.FullName, out _);
 
             string[]? sources = clip.EmbeddedAudioSources ?? (audioCount == 2 ? ["system", "microphone"] : audioCount == 3 ? ["system", "discord", "microphone"] : null);
             string preparedThumbnail = preview && HasThumbnail(thumbnail) ? thumbnail : clip.Thumbnail;
-            if (preview && !HasThumbnail(thumbnail))
+            if (needThumbnail && tempThumbnail is not null)
             {
-                string tempThumbnail = Path.Combine(cache, $"{key}.{Guid.NewGuid():N}.tmp.jpg");
                 try
                 {
-                    await CaptureProcesses.RunAsync(CaptureProcesses.Ffmpeg,
-                        ["-hide_banner", "-v", "error", "-nostdin", "-y", "-ss", "0", "-i", clip.Video, "-threads", "1", "-frames:v", "1", "-vf", "scale=480:-2", "-f", "mjpeg", tempThumbnail],
-                        TimeSpan.FromSeconds(20),
-                        warning => telemetry.Event("library-source-diagnostics", new { clip.Video, warning }),
-                        cancellation: CancellationToken.None).ConfigureAwait(false);
-                    if (HasThumbnail(tempThumbnail))
+                    if (thumbnailWritten && HasThumbnail(tempThumbnail))
                     {
                         File.Move(tempThumbnail, thumbnail, overwrite: true);
                         preparedThumbnail = thumbnail;
                     }
+                    else
+                    {
+                        telemetry.Event("library-thumbnail-unavailable", new { clip.Video, Message = "MediaCore did not produce a thumbnail." });
+                    }
                 }
-                catch (Exception error) when (error is InvalidOperationException or InvalidDataException or OperationCanceledException or IOException or UnauthorizedAccessException)
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 { telemetry.Event("library-thumbnail-unavailable", new { clip.Video, error.Message }); }
                 finally { TryDeleteFile(tempThumbnail); }
             }
@@ -242,78 +251,6 @@ internal sealed partial class ReplayLibraryIndex(string cache, UiTelemetry telem
             return ready;
         }
         finally { gate.Release(); }
-    }
-
-    private static bool TryParseFrameRate(JsonElement video, string property, out double fps)
-    {
-        fps = 0;
-        if (!video.TryGetProperty(property, out JsonElement element) || element.ValueKind != JsonValueKind.String) return false;
-        string? raw = element.GetString();
-        if (string.IsNullOrWhiteSpace(raw)) return false;
-        string[] parts = raw.Split('/');
-        if (!double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double numerator)) return false;
-        double denominator = 1;
-        if (parts.Length > 1 && (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out denominator) || denominator <= 0))
-            return false;
-        double candidate = numerator / denominator;
-        if (!double.IsFinite(candidate) || candidate <= 0 || candidate > 1000) return false;
-        fps = candidate;
-        return true;
-    }
-
-    private static bool TryParseDuration(JsonElement root, JsonElement video, out double duration)
-    {
-        duration = 0;
-        if (root.TryGetProperty("format", out JsonElement format) && TryReadPositiveSeconds(format, "duration", out duration))
-            return true;
-        if (TryReadPositiveSeconds(video, "duration", out duration))
-            return true;
-        if (TryReadTagDuration(video, out duration))
-            return true;
-        if (root.TryGetProperty("format", out JsonElement formatForTags) && TryReadTagDuration(formatForTags, out duration))
-            return true;
-        return false;
-    }
-
-    private static bool TryReadPositiveSeconds(JsonElement container, string property, out double seconds)
-    {
-        seconds = 0;
-        if (!container.TryGetProperty(property, out JsonElement element)) return false;
-        if (element.ValueKind == JsonValueKind.Number && element.TryGetDouble(out double numeric) && double.IsFinite(numeric) && numeric > 0)
-        {
-            seconds = numeric;
-            return true;
-        }
-        if (element.ValueKind == JsonValueKind.String &&
-            double.TryParse(element.GetString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) &&
-            double.IsFinite(parsed) && parsed > 0)
-        {
-            seconds = parsed;
-            return true;
-        }
-        return false;
-    }
-
-    private static bool TryReadTagDuration(JsonElement container, out double seconds)
-    {
-        seconds = 0;
-        if (!container.TryGetProperty("tags", out JsonElement tags) || tags.ValueKind != JsonValueKind.Object) return false;
-        foreach (JsonProperty property in tags.EnumerateObject())
-        {
-            if (!property.Name.StartsWith("DURATION", StringComparison.OrdinalIgnoreCase) || property.Value.ValueKind != JsonValueKind.String)
-                continue;
-            string? raw = property.Value.GetString();
-            if (string.IsNullOrWhiteSpace(raw)) continue;
-            // Формат MKV/WebM: "00:01:23.456000000" — TimeSpan принимает до 7 знаков после точки.
-            int dot = raw.IndexOf('.');
-            if (dot >= 0 && raw.Length - dot - 1 > 7) raw = raw[..(dot + 8)];
-            if (TimeSpan.TryParse(raw, CultureInfo.InvariantCulture, out TimeSpan span) && span.TotalSeconds > 0 && double.IsFinite(span.TotalSeconds))
-            {
-                seconds = span.TotalSeconds;
-                return true;
-            }
-        }
-        return false;
     }
 
     internal void PruneCacheOrphans(IReadOnlyCollection<LibraryEntry> activeEntries, IEnumerable<LibraryEntry> removedEntries, bool fullSweep)
