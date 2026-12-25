@@ -2,12 +2,16 @@
 
 #include <cerrno>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace {
 
 constexpr double kDefaultProbeWindowSeconds = 0.5;
 constexpr double kWindowEpsilonSeconds = 1e-6;
+constexpr double kInitialKeyframeBackoffSeconds = 1.0;
+constexpr double kMaxKeyframeSearchSeconds = 60.0;
+constexpr int kMaxKeyframeSearchAttempts = 10;
 constexpr int kStrictErrorRecognition =
     AV_EF_CRCCHECK | AV_EF_BITSTREAM | AV_EF_BUFFER | AV_EF_EXPLODE;
 
@@ -34,6 +38,359 @@ double resolveFallbackFrameDuration(const AVStream* stream) noexcept {
     };
     const double fromReal = computeFromRate(stream->r_frame_rate);
     return fromReal > 0.0 ? fromReal : computeFromRate(stream->avg_frame_rate);
+}
+
+bool isMpegTsFormat(const AVFormatContext* formatCtx) noexcept {
+    return formatCtx && formatCtx->iformat && formatCtx->iformat->name &&
+           std::strstr(formatCtx->iformat->name, "mpegts") != nullptr;
+}
+
+double packetTimeSeconds(const AVPacket* packet, double timeBase, bool preferPts) noexcept {
+    if (!packet || timeBase <= 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const int64_t ts = preferPts
+        ? (packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts)
+        : (packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts);
+    return ts != AV_NOPTS_VALUE
+        ? static_cast<double>(ts) * timeBase
+        : std::numeric_limits<double>::quiet_NaN();
+}
+
+bool readNextVideoPacket(
+    AVFormatContext* formatCtx,
+    int videoStreamIndex,
+    AVPacket* packet,
+    char* errorBuf,
+    int32_t errorBufSize,
+    int32_t& outStatus) noexcept {
+    while (true) {
+        const int readErr = av_read_frame(formatCtx, packet);
+        if (readErr == AVERROR_EOF) {
+            if (formatCtx->pb && formatCtx->pb->error < 0 && formatCtx->pb->error != AVERROR_EOF) {
+                const int ioErr = formatCtx->pb->error;
+                rewind_media::writeAvError(errorBuf, errorBufSize, "I/O error while reading media file", ioErr);
+                outStatus = isIoError(ioErr) ? REWIND_MEDIA_ERR_IO : REWIND_MEDIA_ERR_FORMAT;
+                return false;
+            }
+            outStatus = REWIND_MEDIA_EOF;
+            return false;
+        }
+        if (readErr < 0) {
+            rewind_media::writeAvError(errorBuf, errorBufSize, "Error reading packet from media file", readErr);
+            outStatus = isIoError(readErr) ? REWIND_MEDIA_ERR_IO : REWIND_MEDIA_ERR_FORMAT;
+            return false;
+        }
+        if (packet->stream_index != videoStreamIndex) {
+            av_packet_unref(packet);
+            continue;
+        }
+        if (packet->data == nullptr && packet->size == 0) {
+            av_packet_unref(packet);
+            continue;
+        }
+        outStatus = REWIND_MEDIA_OK;
+        return true;
+    }
+}
+
+// MPEG-TS binary-searches by PCR/DTS rather than a keyframe index, so av_seek_frame often
+// lands mid-GOP or slightly past a B-frame keyframe. Walk backward to the preceding sync
+// packet before feeding the strict decoder.
+int32_t seekVideoToReadableKeyframe(
+    AVFormatContext* formatCtx,
+    int videoStreamIndex,
+    const AVStream* videoStream,
+    double streamTimeBase,
+    double originSeconds,
+    double targetStartSeconds,
+    AVPacket* packet,
+    bool& outHasPrefetchedPacket,
+    char* errorBuf,
+    int32_t errorBufSize) noexcept {
+    outHasPrefetchedPacket = false;
+
+    const double targetUsDouble = targetStartSeconds * static_cast<double>(AV_TIME_BASE);
+    if (!std::isfinite(targetUsDouble) ||
+        targetUsDouble > static_cast<double>((std::numeric_limits<int64_t>::max)() / 2)) {
+        rewind_media::writeError(errorBuf, errorBufSize, "No readable video frames in the requested segment.");
+        return REWIND_MEDIA_ERR_NO_FRAMES;
+    }
+    const int64_t targetUs = static_cast<int64_t>(std::llround(targetUsDouble));
+    const int seekStream = streamTimeBase > 0.0 ? videoStreamIndex : -1;
+    const int64_t targetTs = streamTimeBase > 0.0
+        ? av_rescale_q(targetUs, AVRational{1, AV_TIME_BASE}, videoStream->time_base)
+        : targetUs;
+
+    int avErr = av_seek_frame(formatCtx, seekStream, targetTs, AVSEEK_FLAG_BACKWARD);
+    if (avErr < 0) {
+        if (avErr == AVERROR_EOF) {
+            rewind_media::writeError(errorBuf, errorBufSize, "No readable video frames in the requested segment.");
+            return REWIND_MEDIA_ERR_NO_FRAMES;
+        }
+        rewind_media::writeAvError(errorBuf, errorBufSize, "Could not seek to target position", avErr);
+        return isIoError(avErr) ? REWIND_MEDIA_ERR_IO : REWIND_MEDIA_ERR_FORMAT;
+    }
+
+    int32_t readStatus = REWIND_MEDIA_OK;
+    if (!readNextVideoPacket(formatCtx, videoStreamIndex, packet, errorBuf, errorBufSize, readStatus)) {
+        if (readStatus == REWIND_MEDIA_EOF) {
+            rewind_media::writeError(errorBuf, errorBufSize, "No readable video frames in the requested segment.");
+            return REWIND_MEDIA_ERR_NO_FRAMES;
+        }
+        return readStatus;
+    }
+
+    const bool initialIsKey = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+    const double initialPts = packetTimeSeconds(packet, streamTimeBase, /*preferPts=*/true);
+    const double initialDts = packetTimeSeconds(packet, streamTimeBase, /*preferPts=*/false);
+    const int64_t initialPos = packet->pos;
+    if (initialIsKey && (!std::isfinite(initialPts) || initialPts <= targetStartSeconds + kWindowEpsilonSeconds)) {
+        outHasPrefetchedPacket = true;
+        return REWIND_MEDIA_OK;
+    }
+
+    if (seekStream < 0 || streamTimeBase <= 0.0) {
+        av_packet_unref(packet);
+        avErr = av_seek_frame(formatCtx, seekStream, targetTs, AVSEEK_FLAG_BACKWARD);
+        if (avErr < 0) {
+            if (avErr == AVERROR_EOF) {
+                rewind_media::writeError(errorBuf, errorBufSize, "No readable video frames in the requested segment.");
+                return REWIND_MEDIA_ERR_NO_FRAMES;
+            }
+            rewind_media::writeAvError(errorBuf, errorBufSize, "Could not seek to target position", avErr);
+            return isIoError(avErr) ? REWIND_MEDIA_ERR_IO : REWIND_MEDIA_ERR_FORMAT;
+        }
+        return REWIND_MEDIA_OK;
+    }
+
+    // Anchor backward search and the 60s backoff budget to the actual landing timestamp when
+    // av_seek_frame stops before targetStartSeconds (for example, near EOF on far-past-EOF probes).
+    double searchAnchorSeconds = targetStartSeconds;
+    if (std::isfinite(initialDts) && initialDts < searchAnchorSeconds) {
+        searchAnchorSeconds = initialDts;
+    } else if (std::isfinite(initialPts) && initialPts < searchAnchorSeconds) {
+        searchAnchorSeconds = initialPts;
+    }
+
+    bool hasBestKey = false;
+    int64_t bestKeyPos = -1;
+    int64_t bestKeySeekTs = AV_NOPTS_VALUE;
+    bool hasEarliestKey = false;
+    int64_t earliestKeyPos = -1;
+    int64_t earliestKeySeekTs = AV_NOPTS_VALUE;
+
+    // Scan forward from the already-read initial packet before stepping backward so we never
+    // treat [initialPos .. pastDecodeStop] as scanned or miss a keyframe inside it.
+    bool initialCompletedScan = false;
+    while (true) {
+        const int64_t pktPos = packet->pos;
+        const double pktPts = packetTimeSeconds(packet, streamTimeBase, /*preferPts=*/true);
+        const double pktDts = packetTimeSeconds(packet, streamTimeBase, /*preferPts=*/false);
+        const bool isKey = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+        const int64_t keyTs = packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
+
+        if (isKey && (!std::isfinite(pktPts) || pktPts <= targetStartSeconds + kWindowEpsilonSeconds)) {
+            hasBestKey = true;
+            bestKeyPos = pktPos;
+            bestKeySeekTs = keyTs;
+        }
+
+        const bool pastDecodeStop = std::isfinite(pktDts) && pktDts > targetStartSeconds + kWindowEpsilonSeconds;
+        av_packet_unref(packet);
+        if (pastDecodeStop) {
+            initialCompletedScan = true;
+            break;
+        }
+        if (!readNextVideoPacket(formatCtx, videoStreamIndex, packet, errorBuf, errorBufSize, readStatus)) {
+            if (readStatus == REWIND_MEDIA_ERR_IO) {
+                return REWIND_MEDIA_ERR_IO;
+            }
+            if (readStatus == REWIND_MEDIA_EOF) {
+                initialCompletedScan = true;
+            }
+            break;
+        }
+    }
+
+    const bool canByteSeek =
+        formatCtx->pb &&
+        (formatCtx->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0 &&
+        formatCtx->iformat &&
+        (formatCtx->iformat->flags & AVFMT_NO_BYTE_SEEK) == 0;
+    const bool isMpegTs = isMpegTsFormat(formatCtx);
+
+    double earliestSeconds = originSeconds;
+    if (videoStream->start_time != AV_NOPTS_VALUE) {
+        const double vsStart = static_cast<double>(videoStream->start_time) * streamTimeBase;
+        if (std::isfinite(vsStart)) {
+            earliestSeconds = (std::min)(earliestSeconds, vsStart);
+        }
+    }
+
+    double scanSeekSeconds = searchAnchorSeconds;
+    double backoffSeconds = kInitialKeyframeBackoffSeconds;
+    double totalBackoff = 0.0;
+    int64_t prevFirstPos = (initialCompletedScan && initialPos >= 0) ? initialPos : -1;
+
+    for (int attempt = 0; !hasBestKey && attempt < kMaxKeyframeSearchAttempts; ++attempt) {
+        const bool isFinalStartAttempt =
+            (scanSeekSeconds - backoffSeconds <= earliestSeconds + kWindowEpsilonSeconds) ||
+            (totalBackoff + backoffSeconds >= kMaxKeyframeSearchSeconds);
+        const double attemptSeconds = isFinalStartAttempt
+            ? (std::max)(earliestSeconds, searchAnchorSeconds - kMaxKeyframeSearchSeconds)
+            : (scanSeekSeconds - backoffSeconds);
+        if (attempt > 0 && attemptSeconds >= scanSeekSeconds - kWindowEpsilonSeconds) {
+            break;
+        }
+
+        const bool hitStreamStart = attemptSeconds <= earliestSeconds + kWindowEpsilonSeconds;
+        totalBackoff = searchAnchorSeconds - attemptSeconds;
+        scanSeekSeconds = attemptSeconds;
+        backoffSeconds *= 2.0;
+
+        int seekRet = -1;
+        if (hitStreamStart && canByteSeek && isMpegTs) {
+            seekRet = av_seek_frame(formatCtx, -1, 0, AVSEEK_FLAG_BYTE);
+        } else if (hitStreamStart && videoStream->start_time != AV_NOPTS_VALUE) {
+            seekRet = av_seek_frame(formatCtx, seekStream, videoStream->start_time, AVSEEK_FLAG_BACKWARD);
+        } else {
+            const double attemptUsDouble = attemptSeconds * static_cast<double>(AV_TIME_BASE);
+            const int64_t attemptUs = static_cast<int64_t>(std::llround(attemptUsDouble));
+            const int64_t attemptTs = av_rescale_q(attemptUs, AVRational{1, AV_TIME_BASE}, videoStream->time_base);
+            seekRet = av_seek_frame(formatCtx, seekStream, attemptTs, AVSEEK_FLAG_BACKWARD);
+        }
+        if (seekRet < 0) {
+            if (isIoError(seekRet)) {
+                rewind_media::writeAvError(errorBuf, errorBufSize, "Could not seek to target position", seekRet);
+                return REWIND_MEDIA_ERR_IO;
+            }
+            break;
+        }
+
+        bool firstInAttempt = true;
+        bool movedEarlier = false;
+        int64_t attemptFirstPos = -1;
+        bool attemptHasBestKey = false;
+        int64_t attemptBestKeyPos = -1;
+        int64_t attemptBestKeySeekTs = AV_NOPTS_VALUE;
+        bool attemptHasEarliestKey = false;
+        int64_t attemptEarliestKeyPos = -1;
+        int64_t attemptEarliestKeySeekTs = AV_NOPTS_VALUE;
+
+        bool completedScan = false;
+        while (true) {
+            if (!readNextVideoPacket(formatCtx, videoStreamIndex, packet, errorBuf, errorBufSize, readStatus)) {
+                if (readStatus == REWIND_MEDIA_ERR_IO) {
+                    return REWIND_MEDIA_ERR_IO;
+                }
+                if (readStatus == REWIND_MEDIA_EOF) {
+                    completedScan = true;
+                }
+                break;
+            }
+
+            const int64_t pktPos = packet->pos;
+            const double pktPts = packetTimeSeconds(packet, streamTimeBase, /*preferPts=*/true);
+            const double pktDts = packetTimeSeconds(packet, streamTimeBase, /*preferPts=*/false);
+            const bool isKey = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+            const int64_t keyTs = packet->dts != AV_NOPTS_VALUE ? packet->dts : packet->pts;
+
+            if (firstInAttempt) {
+                firstInAttempt = false;
+                attemptFirstPos = pktPos;
+                if (prevFirstPos < 0 || (pktPos >= 0 && pktPos < prevFirstPos)) {
+                    movedEarlier = true;
+                }
+            }
+
+            // Record corrupt keyframes too: if the latest sync packet <= targetStart is corrupt,
+            // decoding from it immediately reports the failure instead of hiding it via an older GOP.
+            if (isKey) {
+                if (!attemptHasEarliestKey) {
+                    attemptHasEarliestKey = true;
+                    attemptEarliestKeyPos = pktPos;
+                    attemptEarliestKeySeekTs = keyTs;
+                }
+                if (!std::isfinite(pktPts) || pktPts <= targetStartSeconds + kWindowEpsilonSeconds) {
+                    attemptHasBestKey = true;
+                    attemptBestKeyPos = pktPos;
+                    attemptBestKeySeekTs = keyTs;
+                }
+            }
+
+            // Stop on DTS rather than PTS so B-frame/open-GOP reordering cannot skip a keyframe
+            // whose PTS is <= targetStart while an earlier decode-order packet has PTS > targetStart.
+            const bool pastDecodeStop = std::isfinite(pktDts) && pktDts > targetStartSeconds + kWindowEpsilonSeconds;
+            const bool reachedPrevBoundary =
+                movedEarlier && prevFirstPos >= 0 && pktPos >= 0 && pktPos >= prevFirstPos;
+            av_packet_unref(packet);
+
+            if (pastDecodeStop || reachedPrevBoundary) {
+                completedScan = true;
+                break;
+            }
+        }
+
+        if (attemptHasBestKey) {
+            hasBestKey = true;
+            bestKeyPos = attemptBestKeyPos;
+            bestKeySeekTs = attemptBestKeySeekTs;
+            break;
+        }
+        if (hitStreamStart && attemptHasEarliestKey) {
+            hasEarliestKey = true;
+            earliestKeyPos = attemptEarliestKeyPos;
+            earliestKeySeekTs = attemptEarliestKeySeekTs;
+        }
+        if (completedScan && attemptFirstPos >= 0 && (prevFirstPos < 0 || attemptFirstPos < prevFirstPos)) {
+            prevFirstPos = attemptFirstPos;
+        }
+        if (hitStreamStart) {
+            break;
+        }
+    }
+
+    const bool useSelectedKey = hasBestKey || hasEarliestKey;
+    const int64_t chosenPos = hasBestKey ? bestKeyPos : earliestKeyPos;
+    const int64_t chosenSeekTs = hasBestKey ? bestKeySeekTs : earliestKeySeekTs;
+
+    if (useSelectedKey && canByteSeek && chosenPos >= 0) {
+        avErr = av_seek_frame(formatCtx, -1, chosenPos, AVSEEK_FLAG_BYTE);
+        if (avErr >= 0) {
+            if (readNextVideoPacket(formatCtx, videoStreamIndex, packet, errorBuf, errorBufSize, readStatus)) {
+                const bool readbackIsKey = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+                const double readbackPts = packetTimeSeconds(packet, streamTimeBase, /*preferPts=*/true);
+                const bool readbackPosMatches = packet->pos == chosenPos;
+                const bool readbackWithinTarget =
+                    !hasBestKey ||
+                    !std::isfinite(readbackPts) ||
+                    readbackPts <= targetStartSeconds + kWindowEpsilonSeconds;
+                if (readbackIsKey && readbackPosMatches && readbackWithinTarget) {
+                    outHasPrefetchedPacket = true;
+                    return REWIND_MEDIA_OK;
+                }
+                av_packet_unref(packet);
+            } else if (readStatus == REWIND_MEDIA_ERR_IO) {
+                return REWIND_MEDIA_ERR_IO;
+            }
+        } else if (isIoError(avErr)) {
+            rewind_media::writeAvError(errorBuf, errorBufSize, "Could not seek to target position", avErr);
+            return REWIND_MEDIA_ERR_IO;
+        }
+    }
+
+    const int64_t fallbackTs = (useSelectedKey && chosenSeekTs != AV_NOPTS_VALUE) ? chosenSeekTs : targetTs;
+    avErr = av_seek_frame(formatCtx, seekStream, fallbackTs, AVSEEK_FLAG_BACKWARD);
+    if (avErr < 0) {
+        if (avErr == AVERROR_EOF) {
+            rewind_media::writeError(errorBuf, errorBufSize, "No readable video frames in the requested segment.");
+            return REWIND_MEDIA_ERR_NO_FRAMES;
+        }
+        rewind_media::writeAvError(errorBuf, errorBufSize, "Could not seek to target position", avErr);
+        return isIoError(avErr) ? REWIND_MEDIA_ERR_IO : REWIND_MEDIA_ERR_FORMAT;
+    }
+    return REWIND_MEDIA_OK;
 }
 
 } // namespace
@@ -153,36 +510,31 @@ REWIND_MEDIA_API int32_t rewind_media_probe_video(
     const double targetEndSeconds = targetStartSeconds + window_seconds;
     const double fallbackFrameDuration = resolveFallbackFrameDuration(videoStream);
 
-    if (position_seconds > 0.0) {
-        const double targetUsDouble = targetStartSeconds * static_cast<double>(AV_TIME_BASE);
-        if (!std::isfinite(targetUsDouble) ||
-            targetUsDouble > static_cast<double>((std::numeric_limits<int64_t>::max)() / 2)) {
-            rewind_media::writeError(error_buf, error_buf_size, "No readable video frames in the requested segment.");
-            return REWIND_MEDIA_ERR_NO_FRAMES;
-        }
-        const int64_t targetUs = static_cast<int64_t>(std::llround(targetUsDouble));
-        const int seekStream = streamTimeBase > 0.0 ? videoStreamIndex : -1;
-        const int64_t seekTs = streamTimeBase > 0.0
-            ? av_rescale_q(targetUs, AVRational{1, AV_TIME_BASE}, videoStream->time_base)
-            : targetUs;
-
-        avErr = av_seek_frame(formatCtx.get(), seekStream, seekTs, AVSEEK_FLAG_BACKWARD);
-        if (avErr < 0) {
-            if (avErr == AVERROR_EOF) {
-                rewind_media::writeError(error_buf, error_buf_size, "No readable video frames in the requested segment.");
-                return REWIND_MEDIA_ERR_NO_FRAMES;
-            }
-            rewind_media::writeAvError(error_buf, error_buf_size, "Could not seek to target position", avErr);
-            return isIoError(avErr) ? REWIND_MEDIA_ERR_IO : REWIND_MEDIA_ERR_FORMAT;
-        }
-        avcodec_flush_buffers(codecCtx.get());
-    }
-
     rewind_media::AvPacketPtr packet(av_packet_alloc());
     rewind_media::AvFramePtr frame(av_frame_alloc());
     if (!packet || !frame) {
         rewind_media::writeError(error_buf, error_buf_size, "Could not allocate packet or frame.");
         return REWIND_MEDIA_ERR_INTERNAL;
+    }
+
+    bool hasPrefetchedPacket = false;
+    if (position_seconds > 0.0) {
+        const int32_t seekStatus = seekVideoToReadableKeyframe(
+            formatCtx.get(),
+            videoStreamIndex,
+            videoStream,
+            streamTimeBase,
+            originSeconds,
+            targetStartSeconds,
+            packet.get(),
+            hasPrefetchedPacket,
+            error_buf,
+            error_buf_size);
+        if (seekStatus != REWIND_MEDIA_OK) {
+            av_packet_unref(packet.get());
+            return seekStatus;
+        }
+        avcodec_flush_buffers(codecCtx.get());
     }
 
     int32_t decodedFrames = 0;
@@ -263,33 +615,23 @@ REWIND_MEDIA_API int32_t rewind_media_probe_video(
         }
     };
 
+    bool usingPrefetched = hasPrefetchedPacket;
     while (!reachedWindowEnd) {
-        const int readErr = av_read_frame(formatCtx.get(), packet.get());
-        if (readErr == AVERROR_EOF) {
-            if (formatCtx->pb && formatCtx->pb->error < 0 && formatCtx->pb->error != AVERROR_EOF) {
-                const int ioErr = formatCtx->pb->error;
-                rewind_media::writeAvError(error_buf, error_buf_size, "I/O error while reading media file", ioErr);
-                return isIoError(ioErr) ? REWIND_MEDIA_ERR_IO : REWIND_MEDIA_ERR_FORMAT;
+        if (usingPrefetched) {
+            usingPrefetched = false;
+        } else {
+            int32_t readStatus = REWIND_MEDIA_OK;
+            if (!readNextVideoPacket(formatCtx.get(), videoStreamIndex, packet.get(), error_buf, error_buf_size, readStatus)) {
+                if (readStatus == REWIND_MEDIA_EOF) {
+                    break;
+                }
+                return readStatus;
             }
-            break;
-        }
-        if (readErr < 0) {
-            rewind_media::writeAvError(error_buf, error_buf_size, "Error reading packet from media file", readErr);
-            return isIoError(readErr) ? REWIND_MEDIA_ERR_IO : REWIND_MEDIA_ERR_FORMAT;
-        }
-
-        if (packet->stream_index != videoStreamIndex) {
-            av_packet_unref(packet.get());
-            continue;
         }
         if ((packet->flags & AV_PKT_FLAG_CORRUPT) != 0) {
             av_packet_unref(packet.get());
             rewind_media::writeError(error_buf, error_buf_size, "Demuxer reported a corrupt video packet.");
             return REWIND_MEDIA_ERR_FORMAT;
-        }
-        if (packet->data == nullptr && packet->size == 0) {
-            av_packet_unref(packet.get());
-            continue;
         }
 
         bool packetPending = true;

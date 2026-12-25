@@ -220,6 +220,254 @@ bool writeSyntheticMp4(
     return true;
 }
 
+bool writeSyntheticTs(
+    const fs::path& outputPath,
+    const char* preferredEncoder,
+    AVCodecID fallbackCodecId,
+    int durationSeconds,
+    int fps,
+    int gopSize,
+    int maxBFrames,
+    double startOffsetSeconds,
+    bool withEarlierAudio,
+    std::string& errorOut,
+    const char* kvazaarParams = nullptr) {
+    const std::string pathUtf8 = toUtf8(outputPath);
+
+    AVFormatContext* rawOut = nullptr;
+    int err = avformat_alloc_output_context2(&rawOut, nullptr, "mpegts", pathUtf8.c_str());
+    if (err < 0 || !rawOut) {
+        errorOut = "avformat_alloc_output_context2(mpegts) failed";
+        return false;
+    }
+    AvFormatOutputPtr formatCtx(rawOut);
+
+    const AVCodec* encoder = preferredEncoder ? avcodec_find_encoder_by_name(preferredEncoder) : nullptr;
+    if (!encoder && fallbackCodecId != AV_CODEC_ID_NONE) {
+        encoder = avcodec_find_encoder(fallbackCodecId);
+    }
+    if (!encoder) {
+        errorOut = "No requested LGPL video encoder available for MPEG-TS test fixture generation";
+        return false;
+    }
+
+    AVStream* videoStream = avformat_new_stream(formatCtx.get(), nullptr);
+    if (!videoStream) {
+        errorOut = "avformat_new_stream(video) failed";
+        return false;
+    }
+
+    rewind_media::AvCodecContextPtr encCtx(avcodec_alloc_context3(encoder));
+    if (!encCtx) {
+        errorOut = "avcodec_alloc_context3(video) failed";
+        return false;
+    }
+
+    encCtx->width = 320;
+    encCtx->height = 240;
+    encCtx->time_base = AVRational{1, fps};
+    encCtx->framerate = AVRational{fps, 1};
+    encCtx->pix_fmt = AV_PIX_FMT_YUV420P;
+    encCtx->gop_size = gopSize;
+    encCtx->max_b_frames = maxBFrames;
+    encCtx->bit_rate = 500000;
+    if (kvazaarParams && encCtx->priv_data) {
+        err = av_opt_set(encCtx->priv_data, "kvazaar-params", kvazaarParams, 0);
+        if (err < 0) {
+            errorOut = "av_opt_set(kvazaar-params) failed";
+            return false;
+        }
+    }
+
+    err = avcodec_open2(encCtx.get(), encoder, nullptr);
+    if (err < 0) {
+        errorOut = "avcodec_open2(video) failed";
+        return false;
+    }
+
+    err = avcodec_parameters_from_context(videoStream->codecpar, encCtx.get());
+    if (err < 0) {
+        errorOut = "avcodec_parameters_from_context(video) failed";
+        return false;
+    }
+    videoStream->time_base = AVRational{1, 90000};
+
+    AVStream* audioStream = nullptr;
+    rewind_media::AvCodecContextPtr audioCtx;
+    if (withEarlierAudio) {
+        const AVCodec* aac = avcodec_find_encoder(AV_CODEC_ID_AAC);
+        if (!aac) {
+            errorOut = "No LGPL AAC encoder available for multi-stream MPEG-TS test fixture";
+            return false;
+        }
+        audioStream = avformat_new_stream(formatCtx.get(), nullptr);
+        audioCtx.reset(avcodec_alloc_context3(aac));
+        if (!audioStream || !audioCtx) {
+            errorOut = "Could not allocate audio stream or context";
+            return false;
+        }
+        audioCtx->sample_rate = 48000;
+        av_channel_layout_default(&audioCtx->ch_layout, 2);
+        audioCtx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+        audioCtx->bit_rate = 96000;
+        audioCtx->time_base = AVRational{1, audioCtx->sample_rate};
+        err = avcodec_open2(audioCtx.get(), aac, nullptr);
+        if (err < 0) {
+            errorOut = "avcodec_open2(audio) failed";
+            return false;
+        }
+        err = avcodec_parameters_from_context(audioStream->codecpar, audioCtx.get());
+        if (err < 0) {
+            errorOut = "avcodec_parameters_from_context(audio) failed";
+            return false;
+        }
+        audioStream->time_base = AVRational{1, 90000};
+    }
+
+    if (!(formatCtx->oformat->flags & AVFMT_NOFILE)) {
+        err = avio_open(&formatCtx->pb, pathUtf8.c_str(), AVIO_FLAG_WRITE);
+        if (err < 0) {
+            errorOut = "avio_open(mpegts) failed";
+            return false;
+        }
+    }
+
+    AVDictionary* rawOpts = nullptr;
+    if (startOffsetSeconds > 0.0) {
+        av_dict_set(&rawOpts, "mpegts_copyts", "1", 0);
+    }
+    rewind_media::AvDictionaryPtr opts(rawOpts);
+    AVDictionary* optsPass = opts.release();
+    err = avformat_write_header(formatCtx.get(), &optsPass);
+    opts.reset(optsPass);
+    if (err < 0) {
+        errorOut = "avformat_write_header(mpegts) failed";
+        return false;
+    }
+
+    rewind_media::AvPacketPtr pkt(av_packet_alloc());
+    rewind_media::AvFramePtr vFrame(av_frame_alloc());
+    if (!pkt || !vFrame) {
+        errorOut = "av_packet_alloc or av_frame_alloc failed";
+        return false;
+    }
+
+    const int64_t offset90k = static_cast<int64_t>(std::llround(startOffsetSeconds * 90000.0));
+    const int64_t videoLead90k = withEarlierAudio ? 4500 : 0; // Audio starts 50ms before video.
+
+    auto drainStream = [&](AVCodecContext* ctx, AVStream* stream, int64_t extraOffset90k) -> bool {
+        while (true) {
+            const int recvErr = avcodec_receive_packet(ctx, pkt.get());
+            if (recvErr == AVERROR(EAGAIN) || recvErr == AVERROR_EOF) {
+                return true;
+            }
+            if (recvErr < 0) {
+                errorOut = "avcodec_receive_packet(mpegts) failed";
+                return false;
+            }
+            av_packet_rescale_ts(pkt.get(), ctx->time_base, stream->time_base);
+            if (pkt->pts != AV_NOPTS_VALUE) pkt->pts += offset90k + extraOffset90k;
+            if (pkt->dts != AV_NOPTS_VALUE) pkt->dts += offset90k + extraOffset90k;
+            pkt->stream_index = stream->index;
+            const int writeErr = av_interleaved_write_frame(formatCtx.get(), pkt.get());
+            av_packet_unref(pkt.get());
+            if (writeErr < 0) {
+                errorOut = "av_interleaved_write_frame(mpegts) failed";
+                return false;
+            }
+        }
+    };
+
+    if (withEarlierAudio && audioCtx && audioStream) {
+        rewind_media::AvFramePtr aFrame(av_frame_alloc());
+        if (!aFrame) {
+            errorOut = "av_frame_alloc(audio) failed";
+            return false;
+        }
+        aFrame->format = audioCtx->sample_fmt;
+        aFrame->sample_rate = audioCtx->sample_rate;
+        aFrame->nb_samples = audioCtx->frame_size > 0 ? audioCtx->frame_size : 1024;
+        if (av_channel_layout_copy(&aFrame->ch_layout, &audioCtx->ch_layout) < 0 ||
+            av_frame_get_buffer(aFrame.get(), 0) < 0) {
+            errorOut = "audio frame setup failed";
+            return false;
+        }
+        const int64_t totalSamples = static_cast<int64_t>(durationSeconds) * audioCtx->sample_rate;
+        for (int64_t sample = 0; sample < totalSamples; sample += aFrame->nb_samples) {
+            if (av_frame_make_writable(aFrame.get()) < 0) {
+                errorOut = "av_frame_make_writable(audio) failed";
+                return false;
+            }
+            for (int ch = 0; ch < 2; ++ch) {
+                float* dst = reinterpret_cast<float*>(aFrame->data[ch]);
+                for (int s = 0; s < aFrame->nb_samples; ++s) {
+                    dst[s] = 0.05f * std::sin(static_cast<float>((sample + s) * 2.0 * 3.14159265 * 440.0 / 48000.0));
+                }
+            }
+            aFrame->pts = sample;
+            if (avcodec_send_frame(audioCtx.get(), aFrame.get()) < 0 ||
+                !drainStream(audioCtx.get(), audioStream, 0)) {
+                return false;
+            }
+        }
+        if (avcodec_send_frame(audioCtx.get(), nullptr) < 0 ||
+            !drainStream(audioCtx.get(), audioStream, 0)) {
+            return false;
+        }
+    }
+
+    vFrame->format = encCtx->pix_fmt;
+    vFrame->width = encCtx->width;
+    vFrame->height = encCtx->height;
+    err = av_frame_get_buffer(vFrame.get(), 0);
+    if (err < 0) {
+        errorOut = "av_frame_get_buffer(video) failed";
+        return false;
+    }
+
+    const int totalFrames = durationSeconds * fps;
+    for (int i = 0; i < totalFrames; ++i) {
+        err = av_frame_make_writable(vFrame.get());
+        if (err < 0) {
+            errorOut = "av_frame_make_writable(video) failed";
+            return false;
+        }
+        for (int y = 0; y < encCtx->height; ++y) {
+            uint8_t* row = vFrame->data[0] + y * vFrame->linesize[0];
+            for (int x = 0; x < encCtx->width; ++x) {
+                row[x] = static_cast<uint8_t>((x * 3 + y * 5 + i * 11) & 0xFF);
+            }
+        }
+        for (int y = 0; y < encCtx->height / 2; ++y) {
+            uint8_t* uRow = vFrame->data[1] + y * vFrame->linesize[1];
+            uint8_t* vRow = vFrame->data[2] + y * vFrame->linesize[2];
+            for (int x = 0; x < encCtx->width / 2; ++x) {
+                uRow[x] = static_cast<uint8_t>((128 + x + i * 3) & 0xFF);
+                vRow[x] = static_cast<uint8_t>((64 + y + i * 5) & 0xFF);
+            }
+        }
+        vFrame->pts = i;
+        vFrame->pict_type = (i % gopSize == 0) ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+
+        if (avcodec_send_frame(encCtx.get(), vFrame.get()) < 0 ||
+            !drainStream(encCtx.get(), videoStream, videoLead90k)) {
+            return false;
+        }
+    }
+
+    if (avcodec_send_frame(encCtx.get(), nullptr) < 0 ||
+        !drainStream(encCtx.get(), videoStream, videoLead90k)) {
+        return false;
+    }
+
+    err = av_write_trailer(formatCtx.get());
+    if (err < 0) {
+        errorOut = "av_write_trailer(mpegts) failed";
+        return false;
+    }
+    return true;
+}
+
 bool readFileBytes(const fs::path& path, std::vector<uint8_t>& outBytes) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
@@ -461,6 +709,169 @@ int main() {
 
     status = rewind_media_probe_video(toUtf8(validMp4).c_str(), std::numeric_limits<double>::quiet_NaN(), 0.5, &result, errBuf, sizeof(errBuf));
     if (!expect(status == REWIND_MEDIA_ERR_INVALID_ARG, "NaN position must return REWIND_MEDIA_ERR_INVALID_ARG")) return 1;
+
+    // 9. MPEG-TS regression: H.264 GOP=60 with CaptureWorker-style non-zero start_time (0.283333s).
+    const fs::path h264Ts = temp.dir / "valid-h264-offset.ts";
+    if (!writeSyntheticTs(h264Ts, "libopenh264", AV_CODEC_ID_MPEG4, 5, 30, 60, 0, 0.283333, false, genErr)) {
+        std::fprintf(stderr, "FAIL: could not generate valid-h264-offset.ts: %s\n", genErr.c_str());
+        return 1;
+    }
+    for (double pos : {0.0, 0.25, 0.5, 1.0, 1.5, 1.95, 2.0, 2.5, 4.5, 4.85}) {
+        status = rewind_media_probe_video(toUtf8(h264Ts).c_str(), pos, 0.5, &result, errBuf, sizeof(errBuf));
+        const int32_t minFrames = pos >= 4.7 ? 1 : 10;
+        if (!expect(status == REWIND_MEDIA_OK && result.decoded_frames >= minFrames,
+                    "healthy H.264 MPEG-TS with non-zero start_time must succeed at arbitrary timestamps")) {
+            std::fprintf(stderr, "  pos=%.2f status=%d frames=%d first=%.4f err=%s\n", pos, status, result.decoded_frames, result.first_frame_seconds, errBuf);
+            return 1;
+        }
+        if (!expect(result.first_frame_seconds >= pos - 0.08 && result.first_frame_seconds <= pos + 0.08,
+                    "H.264 MPEG-TS first_frame_seconds must stay aligned to requested position")) {
+            std::fprintf(stderr, "  pos=%.2f first=%.4f\n", pos, result.first_frame_seconds);
+            return 1;
+        }
+    }
+    for (double eofPos : {5.1, 70.0, 100.0}) {
+        status = rewind_media_probe_video(toUtf8(h264Ts).c_str(), eofPos, 0.5, &result, errBuf, sizeof(errBuf));
+        if (!expect(status == REWIND_MEDIA_ERR_NO_FRAMES && result.decoded_frames == 0,
+                    "H.264 MPEG-TS past EOF (including >60s) must return REWIND_MEDIA_ERR_NO_FRAMES")) {
+            std::fprintf(stderr, "  pos=%.2f status=%d frames=%d err=%s\n", eofPos, status, result.decoded_frames, errBuf);
+            return 1;
+        }
+    }
+
+    // 10. MPEG-TS regression: B-frame stream (DTS < PTS reordering skips GOP keyframes under raw binary seek).
+    const fs::path bframeTs = temp.dir / "valid-bframes.ts";
+    if (!writeSyntheticTs(bframeTs, "mpeg2video", AV_CODEC_ID_MPEG2VIDEO, 5, 30, 60, 2, 0.233333, false, genErr)) {
+        std::fprintf(stderr, "FAIL: could not generate valid-bframes.ts: %s\n", genErr.c_str());
+        return 1;
+    }
+    for (double pos : {0.0, 0.25, 0.5, 1.5, 1.95, 2.0, 2.05, 2.5, 4.85}) {
+        status = rewind_media_probe_video(toUtf8(bframeTs).c_str(), pos, 0.5, &result, errBuf, sizeof(errBuf));
+        const int32_t minFrames = pos >= 4.7 ? 1 : 10;
+        if (!expect(status == REWIND_MEDIA_OK && result.decoded_frames >= minFrames,
+                    "healthy B-frame MPEG-TS must succeed across GOP boundaries and mid-GOP positions")) {
+            std::fprintf(stderr, "  pos=%.2f status=%d frames=%d first=%.4f err=%s\n", pos, status, result.decoded_frames, result.first_frame_seconds, errBuf);
+            return 1;
+        }
+    }
+    for (double eofPos : {5.1, 70.0, 100.0}) {
+        status = rewind_media_probe_video(toUtf8(bframeTs).c_str(), eofPos, 0.5, &result, errBuf, sizeof(errBuf));
+        if (!expect(status == REWIND_MEDIA_ERR_NO_FRAMES && result.decoded_frames == 0,
+                    "B-frame MPEG-TS past EOF (including >60s) must return REWIND_MEDIA_ERR_NO_FRAMES")) {
+            std::fprintf(stderr, "  pos=%.2f status=%d frames=%d err=%s\n", eofPos, status, result.decoded_frames, errBuf);
+            return 1;
+        }
+    }
+
+    // 11. MPEG-TS regression: audio stream starts 50ms earlier than video stream.
+    const fs::path avOffsetTs = temp.dir / "valid-av-offset.ts";
+    if (!writeSyntheticTs(avOffsetTs, "libopenh264", AV_CODEC_ID_MPEG4, 5, 30, 60, 0, 1.4, true, genErr)) {
+        std::fprintf(stderr, "FAIL: could not generate valid-av-offset.ts: %s\n", genErr.c_str());
+        return 1;
+    }
+    for (double pos : {0.0, 0.01, 0.04, 0.5, 1.5, 2.0, 2.5}) {
+        status = rewind_media_probe_video(toUtf8(avOffsetTs).c_str(), pos, 0.5, &result, errBuf, sizeof(errBuf));
+        if (!expect(status == REWIND_MEDIA_OK && result.decoded_frames >= 10,
+                    "MPEG-TS where audio precedes video must succeed at start and mid-GOP positions")) {
+            std::fprintf(stderr, "  pos=%.2f status=%d frames=%d first=%.4f err=%s\n", pos, status, result.decoded_frames, result.first_frame_seconds, errBuf);
+            return 1;
+        }
+    }
+
+    // 12. MPEG-TS partial corruption: damaged GOP 0 payload must fail at 0.5s and recover at 2.5s.
+    std::vector<uint8_t> tsBytes;
+    if (!expect(readFileBytes(h264Ts, tsBytes) && tsBytes.size() > 188 * 20, "reading valid-h264-offset.ts bytes")) return 1;
+    size_t corruptedPackets = 0;
+    for (size_t off = 188 * 10; off + 188 <= tsBytes.size() / 4; off += 188) {
+        if (tsBytes[off] != 0x47) continue;
+        const int pid = ((tsBytes[off + 1] & 0x1F) << 8) | tsBytes[off + 2];
+        if (pid == 0x100) {
+            for (size_t k = 12; k < 188; ++k) {
+                tsBytes[off + k] ^= 0xAA;
+            }
+            ++corruptedPackets;
+        }
+    }
+    if (!expect(corruptedPackets > 0, "should corrupt video TS packets inside GOP 0")) return 1;
+    const fs::path partialCorruptTs = temp.dir / "corrupt-gop0.ts";
+    if (!expect(writeFileBytes(partialCorruptTs, tsBytes.data(), tsBytes.size()), "writing corrupt-gop0.ts")) return 1;
+
+    status = rewind_media_probe_video(toUtf8(partialCorruptTs).c_str(), 0.5, 0.5, &result, errBuf, sizeof(errBuf));
+    if (!expect(status != REWIND_MEDIA_OK && result.decoded_frames == 0,
+                "partially corrupt MPEG-TS must reject damaged GOP 0 segment")) {
+        std::fprintf(stderr, "  status=%d frames=%d err=%s\n", status, result.decoded_frames, errBuf);
+        return 1;
+    }
+    status = rewind_media_probe_video(toUtf8(partialCorruptTs).c_str(), 2.5, 0.5, &result, errBuf, sizeof(errBuf));
+    if (!expect(status == REWIND_MEDIA_OK && result.decoded_frames >= 10,
+                "partially corrupt MPEG-TS must succeed when probing intact GOP 1 mid-GOP")) {
+        std::fprintf(stderr, "  status=%d frames=%d err=%s\n", status, result.decoded_frames, errBuf);
+        return 1;
+    }
+
+    // 13. MPEG-TS regression: LGPL HEVC (libkvazaar) GOP=60 with non-zero start_time (0.233333s),
+    // far-past-EOF (>60s), and partial GOP-0 corruption recovery.
+    if (!expect(avcodec_find_encoder_by_name("libkvazaar") != nullptr,
+                "libkvazaar HEVC encoder must be available in the LGPL FFmpeg SDK")) {
+        return 1;
+    }
+    const fs::path hevcTs = temp.dir / "valid-hevc-kvazaar.ts";
+    if (!writeSyntheticTs(hevcTs, "libkvazaar", AV_CODEC_ID_NONE, 5, 30, 60, 0, 0.233333, false, genErr, "gop=0,period=60")) {
+        std::fprintf(stderr, "FAIL: could not generate valid-hevc-kvazaar.ts: %s\n", genErr.c_str());
+        return 1;
+    }
+    for (double pos : {0.0, 0.25, 0.5, 1.0, 1.5, 1.95, 2.0, 2.05, 2.5, 4.5, 4.85}) {
+        status = rewind_media_probe_video(toUtf8(hevcTs).c_str(), pos, 0.5, &result, errBuf, sizeof(errBuf));
+        const int32_t minFrames = pos >= 4.7 ? 1 : 10;
+        if (!expect(status == REWIND_MEDIA_OK && result.decoded_frames >= minFrames,
+                    "healthy libkvazaar HEVC MPEG-TS must succeed at arbitrary mid-GOP and GOP boundary timestamps")) {
+            std::fprintf(stderr, "  pos=%.2f status=%d frames=%d first=%.4f err=%s\n", pos, status, result.decoded_frames, result.first_frame_seconds, errBuf);
+            return 1;
+        }
+        if (!expect(result.first_frame_seconds >= pos - 0.08 && result.first_frame_seconds <= pos + 0.08,
+                    "HEVC MPEG-TS first_frame_seconds must stay aligned to requested position")) {
+            std::fprintf(stderr, "  pos=%.2f first=%.4f\n", pos, result.first_frame_seconds);
+            return 1;
+        }
+    }
+    for (double eofPos : {5.1, 65.0, 70.0, 100.0}) {
+        status = rewind_media_probe_video(toUtf8(hevcTs).c_str(), eofPos, 0.5, &result, errBuf, sizeof(errBuf));
+        if (!expect(status == REWIND_MEDIA_ERR_NO_FRAMES && result.decoded_frames == 0,
+                    "HEVC MPEG-TS past EOF (including >60s) must return REWIND_MEDIA_ERR_NO_FRAMES")) {
+            std::fprintf(stderr, "  pos=%.2f status=%d frames=%d err=%s\n", eofPos, status, result.decoded_frames, errBuf);
+            return 1;
+        }
+    }
+
+    std::vector<uint8_t> hevcTsBytes;
+    if (!expect(readFileBytes(hevcTs, hevcTsBytes) && hevcTsBytes.size() > 188 * 20, "reading valid-hevc-kvazaar.ts bytes")) return 1;
+    size_t corruptedHevcPackets = 0;
+    for (size_t off = 188 * 10; off + 188 <= hevcTsBytes.size() / 4; off += 188) {
+        if (hevcTsBytes[off] != 0x47) continue;
+        const int pid = ((hevcTsBytes[off + 1] & 0x1F) << 8) | hevcTsBytes[off + 2];
+        if (pid == 0x100) {
+            for (size_t k = 12; k < 188; ++k) {
+                hevcTsBytes[off + k] ^= 0xAA;
+            }
+            ++corruptedHevcPackets;
+        }
+    }
+    if (!expect(corruptedHevcPackets > 0, "should corrupt video TS packets inside HEVC GOP 0")) return 1;
+    const fs::path partialCorruptHevcTs = temp.dir / "corrupt-hevc-gop0.ts";
+    if (!expect(writeFileBytes(partialCorruptHevcTs, hevcTsBytes.data(), hevcTsBytes.size()), "writing corrupt-hevc-gop0.ts")) return 1;
+
+    status = rewind_media_probe_video(toUtf8(partialCorruptHevcTs).c_str(), 0.5, 0.5, &result, errBuf, sizeof(errBuf));
+    if (!expect(status != REWIND_MEDIA_OK && result.decoded_frames == 0,
+                "partially corrupt HEVC MPEG-TS must reject damaged GOP 0 segment")) {
+        std::fprintf(stderr, "  status=%d frames=%d err=%s\n", status, result.decoded_frames, errBuf);
+        return 1;
+    }
+    status = rewind_media_probe_video(toUtf8(partialCorruptHevcTs).c_str(), 2.5, 0.5, &result, errBuf, sizeof(errBuf));
+    if (!expect(status == REWIND_MEDIA_OK && result.decoded_frames >= 10,
+                "partially corrupt HEVC MPEG-TS must succeed when probing intact GOP 1 mid-GOP")) {
+        std::fprintf(stderr, "  status=%d frames=%d err=%s\n", status, result.decoded_frames, errBuf);
+        return 1;
+    }
 
     return 0;
 }
